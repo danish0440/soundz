@@ -3,38 +3,78 @@
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular, rgb};
 use crate::widgets::{
-    PannerEdit, PannerSpeaker, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text, raised_key,
-    rec_toggle, selector_box, selector_box_with_tooltip, shade, surround_panner, text_toggle, vgradient,
+    PannerEdit, PannerSpeaker, SelectorLabels, db_text, fader, fader_slot, groove, inset, meter, meter_scale, multi_meter, pan_knob, pan_text,
+    raised_key, rec_toggle, selector_box_named, shade, surround_panner, text_toggle, vgradient,
 };
 use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundz_model::{ChannelFormat, Route, SurroundPan, Track, TrackId, TrackKind};
-use soundz_playback::MeterSnapshot;
+use soundz_model::{ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
+
+mod modifiers;
+mod output;
+mod plugin_menu;
+mod routing;
+mod sends;
+mod slots;
+
+pub(crate) use output::{output_window, toggle_output_window};
+pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
+pub(crate) use routing::{input_name, route_name, route_popup};
+#[cfg(test)]
+use sends::dragged_send_db;
+pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
+pub(crate) use sends::{send_slot, send_window};
+pub(crate) use slots::{insert_slot, instrument_slot};
 
 pub fn strip_width(narrow: bool) -> f32 {
     if narrow { 64.0 } else { 98.0 }
 }
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
+    if !app.ui.status.is_empty() {
+        let t = Tokens::current();
+        // Wrapped to the window, so a long summary (skip reasons) stays readable at the narrowest size.
+        let galley = status_galley(ui, &app.ui.status, (ui.available_width() - 20.0).max(40.0), t.text_dim);
+        let height = (galley.size().y + 8.0).max(22.0);
+        egui::Panel::bottom("mix_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
+            let r = ui.max_rect();
+            ui.painter().galley(pos2(r.min.x + 10.0, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
+        });
+    }
     crate::docking::show(app, ui, crate::MainWindow::Mix);
+}
+
+/// The status line's text (as the Edit window has it, under its strips: the last message, such as
+/// what inserting on many tracks did and skipped) wrapped to `width`. egui's layout cache keeps it
+/// between passes and drops it when the font atlas is rebuilt, which a galley kept here would not see.
+fn status_galley(ui: &Ui, status: &str, width: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
+    let mut text = status.to_owned();
+    soundz_model::truncate_chars(&mut text, 4 * soundz_model::MAX_NAME_CHARS);
+    ui.painter().layout(text, regular(11.0), color, width)
 }
 
 /// The Mix window in its own native window (Window › Mix in Separate Window), so Edit and Mix can
 /// be seen at once, e.g. one per monitor. Closing that window brings Mix back into the main one.
 /// Backends without multiple windows show it as a floating egui window instead.
 pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
-    let title = format!("{}  —  Mix", app.engine.session().name);
+    let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Mix"));
     let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 720.0]).with_min_inner_size([480.0, 320.0]);
-    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("soundz.mix"), builder, |ui, _class| {
+    ctx.show_viewport_immediate(separate_viewport(), builder, |ui, _class| {
         ui.set_style(ui.ctx().global_style());
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         show(app, ui);
+        crate::app::status_live_region(ui, &app.ui, true);
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             separate_closed(app);
         }
     });
+}
+
+/// The Mix window's own native window, while Mix is in a separate window.
+pub(crate) fn separate_viewport() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("soundz.mix")
 }
 
 /// The separate Mix window was closed: Mix goes back into the main window.
@@ -43,22 +83,204 @@ pub fn separate_closed(app: &mut SoundApp) {
     app.ui.window = crate::MainWindow::Mix;
 }
 
+/// Whether a track has a strip in the Mix window: the Edit window's rule (unhidden, every folder above it open),
+/// less video tracks, which have no mixer.
+pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
+    t.kind != TrackKind::Video && s.track_shown(t)
+}
+
+/// The least height of a strip's body before its controls are measured.
+const MIN_STRIP_H: f32 = 560.0;
+/// How far in from the strips' edges the outermost frame's line runs, and how much further in each nested frame's
+/// line runs: the lines stay in the margin round a strip's controls, never across them.
+const FRAME_INSET: f32 = 0.75;
+const FRAME_STEP: f32 = 1.25;
+const FRAME_STROKE: f32 = 1.25;
+/// How many nesting levels' lines the 4 pt margin holds. Past that, every folder still gets its outline: a strip
+/// nested deeper is wider by one [`FRAME_STEP`] each side per extra level, so its controls keep their width, and the
+/// strips' controls start one step lower per level the deepest strip has past this, so their rows still line up.
+const MARGIN_LEVELS: usize = 3;
+/// The margin between a strip's edges and its controls.
+const STRIP_MARGIN: f32 = 4.0;
+/// The colour bar across the top of a folder's own strip.
+const FOLDER_BAR_H: f32 = 3.0;
+
+/// The folders a track sits in, outermost first: the folder at index `n` is nested `n` folders deep. Read from
+/// membership (`Track::folder`), not from a track kind, so every kind of folder is framed.
+fn enclosing_folders(s: &Session, id: TrackId) -> Vec<TrackId> {
+    let mut chain = Vec::new();
+    let mut current = s.track(id).and_then(|t| t.folder);
+    // The cap guards against a cyclic folder chain in a hostile session file, as `track_shown` does.
+    for _ in 0..64 {
+        let Some(folder) = current.and_then(|f| s.track(f)) else { break };
+        chain.push(folder.id);
+        current = folder.folder;
+    }
+    chain.reverse();
+    chain
+}
+
+/// Draw the horizontal Mix window strips for visible non-video tracks, with a frame round each open folder's
+/// members, scroll one requested strip into view and open New Tracks when the space past the last strip is
+/// double-clicked.
 pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
-    let ids: Vec<TrackId> = app.engine.session().tracks.iter().filter(|x| !x.hidden && x.kind != TrackKind::Video).map(|x| x.id).collect();
-    // Per-channel peaks for multichannel meters (read once per frame).
-    let snap = app.player.as_ref().filter(|_| app.meters_live()).map(|p| p.meters());
-    egui::ScrollArea::horizontal().auto_shrink([false, false]).show(ui, |ui| {
-        ui.horizontal_top(|ui| {
+    let s = app.engine.session();
+    let ids: Vec<TrackId> = s.tracks.iter().filter(|x| in_mix(s, x)).map(|x| x.id).collect();
+    let chains: Vec<Vec<TrackId>> = ids.iter().map(|id| enclosing_folders(s, *id)).collect();
+    // A cyclic chain is cut at 64 links by `enclosing_folders`, so a hostile file can't make this unbounded.
+    let levels = chains.iter().map(Vec::len).max().unwrap_or(0);
+    // Room over the strips' controls for the top lines of folders nested past the margin.
+    let deep_top = levels.saturating_sub(MARGIN_LEVELS) as f32 * FRAME_STEP;
+    // Taken for this frame only: a strip that isn't drawn (hidden track, or one in a closed folder) must not scroll
+    // the Mix whenever it comes back. A request made during this frame (the strip's menu) waits for the next.
+    let scroll_to = app.mix_scroll_into_view.take();
+    // Strips fill the window's height, but never less than their controls need, so a window too short for them
+    // scrolls down to the bottom row rather than cutting it off. How tall a strip's body must be depends on the
+    // sections the Mix shows, so it is measured as the strips are drawn and used from the next frame on.
+    let body_id = ui.scope_id().with("mix_strip_body");
+    let body = ui.ctx().data(|d| d.get_temp::<f32>(body_id)).unwrap_or(MIN_STRIP_H).max(MIN_STRIP_H);
+    let tall = ui.available_height() < body;
+    let scroll = egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).vertical_scroll_bar_label(crate::localization::text("Mix"));
+    scroll.show(ui, |ui| {
+        // Every strip is the window's height when that leaves room for its measured body.
+        let h = if tall { body } else { ui.available_height().max(body) };
+        let strips = ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
-            for id in ids {
-                strip(app, ui, id, snap.as_ref());
+            let drawn: Vec<StripLayout> =
+                ids.iter().zip(&chains).map(|(id, chain)| strip(app, ui, *id, chain, scroll_to == Some(*id), deep_top, h)).collect();
+            let columns: Vec<Rect> = drawn.iter().map(|d| d.column).collect();
+            let needed = drawn.iter().map(|d| d.needed).fold(MIN_STRIP_H, f32::max);
+            if (needed - body).abs() > 0.5 {
+                ui.ctx().data_mut(|d| d.insert_temp(body_id, needed));
+                ui.ctx().request_repaint();
+            }
+            if levels > 0 {
+                // Looked up once a redraw, not per frame and member: a session can have hundreds of tracks.
+                let session = app.engine.session();
+                let tracks: std::collections::HashMap<TrackId, &Track> = session.tracks.iter().map(|t| (t.id, t)).collect();
+                for level in 0..levels {
+                    for frame in folder_frames(&ids, &chains, &columns, level) {
+                        folder_frame(ui, &tracks, &frame);
+                    }
+                }
             }
             let rest = Rect::from_min_max(pos2(ui.cursor().min.x, ui.clip_rect().min.y), ui.clip_rect().max);
-            if rest.width() > 4.0 && ui.interact(rest, ui.id().with("past_strips"), Sense::click()).double_clicked() {
+            if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::click()).double_clicked() {
                 let _ = app.dialogs.open_for_command(&app.engine, "track.new");
             }
+            drawn
         });
+        if tall {
+            reveal_focused_control(ui, strips.response.rect, &strips.inner);
+        }
     });
+}
+
+/// Reveal a newly focused Mix control vertically while keeping the horizontal position.
+fn reveal_focused_control(ui: &Ui, strips: Rect, drawn: &[StripLayout]) {
+    let Some(id) = ui.ctx().memory(|memory| memory.focused()) else { return };
+    let Some(focus) = ui.ctx().read_response(id) else { return };
+    if focus.layer_id != ui.layer_id() || !focus.gained_focus() {
+        return;
+    }
+    // The nested text editor can grow beyond the strip, but the Mix reveals only its fixed box.
+    let rect = drawn.iter().filter_map(|strip| strip.comments).find_map(|(field, bounds)| (field == id).then_some(bounds)).unwrap_or(focus.rect);
+    if !strips.contains_rect(rect) {
+        return;
+    }
+    let visible = ui.clip_rect();
+    let dy = if rect.top() < visible.top() { visible.top() - rect.top() } else { (visible.bottom() - rect.bottom()).min(0.0) };
+    if dy != 0.0 {
+        ui.scroll_with_delta(vec2(0.0, dy));
+    }
+}
+
+/// One frame round a run of neighbouring strips inside one folder: its members, the folder's own strip left out.
+struct FolderFrame {
+    folder: TrackId,
+    /// How many folders this one is nested in: deeper frames are drawn further in, inside their parents'.
+    level: usize,
+    /// The frame's outline, inset from the strips it encloses.
+    rect: Rect,
+    /// The member strips it encloses, in order. The first tells apart two frames of one folder, when a track outside
+    /// the folder sits between its members.
+    members: Vec<TrackId>,
+}
+
+/// The frames of folders nested `level` deep: each run of neighbouring strips inside the same such folder. A closed
+/// folder's members have no strips, so it gets no frame.
+fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], columns: &[Rect], level: usize) -> Vec<FolderFrame> {
+    let at = |i: usize| chains.get(i).and_then(|b| b.get(level)).copied();
+    let inset = FRAME_INSET + FRAME_STEP * level as f32;
+    let mut frames = Vec::new();
+    let mut i = 0;
+    while i < ids.len() {
+        let Some(folder) = at(i) else {
+            i += 1;
+            continue;
+        };
+        let start = i;
+        while at(i) == Some(folder) {
+            i += 1;
+        }
+        let (Some(first), Some(last)) = (columns.get(start), columns.get(i - 1)) else { continue };
+        let rect = Rect::from_min_max(first.min, pos2(last.max.x, first.max.y.max(last.max.y))).shrink(inset);
+        frames.push(FolderFrame { folder, level, rect, members: ids.get(start..i).unwrap_or_default().to_vec() });
+    }
+    frames
+}
+
+/// A folder's frame in its colour, round its members' strips and inside their margin. It is decoration; its node names the folder and the members it holds, and each
+/// member strip's name says its folder, so colour isn't the only sign of who belongs.
+fn folder_frame(ui: &mut Ui, tracks: &std::collections::HashMap<TrackId, &Track>, frame: &FolderFrame) {
+    let Some(folder) = tracks.get(&frame.folder) else { return };
+    // A frame scrolled out of view is neither painted nor named.
+    if !ui.is_rect_visible(frame.rect) {
+        return;
+    }
+    let stroke = Stroke::new(FRAME_STROKE, rgb(folder.color));
+    ui.painter().rect_stroke(frame.rect, CornerRadius::same(3), stroke, StrokeKind::Middle);
+    // The node takes only the frame's top edge, the strips' empty margin over their controls, so it never sits on a
+    // control's pointer area.
+    let edge = Rect::from_min_max(frame.rect.min - vec2(0.0, FRAME_STROKE), pos2(frame.rect.max.x, frame.rect.min.y + FRAME_STROKE));
+    let first = frame.members.first().map_or(0, |m| m.0);
+    let resp = ui.interact(edge, ui.scope_id().with(("folder_frame", frame.folder.0, frame.level, first)), Sense::hover());
+    // The name is built only when egui asks for it: while assistive technology is listening.
+    resp.widget_info(|| {
+        let names: Vec<&str> = frame.members.iter().filter_map(|m| tracks.get(m)).map(|m| m.name.as_str()).collect();
+        egui::WidgetInfo::labeled(egui::Role::Group, true, crate::localized_format!("{} folder: {}", folder.name, names.join(", ")))
+    });
+}
+
+/// The open/closed triangle: pointing down when open, right when closed. Painted, as the glyphs may be missing.
+fn disclosure(p: &egui::Painter, c: egui::Pos2, open: bool, color: Color32) {
+    let pts = if open {
+        vec![c + vec2(-3.5, -2.0), c + vec2(3.5, -2.0), c + vec2(0.0, 2.5)]
+    } else {
+        vec![c + vec2(-2.0, -3.5), c + vec2(2.5, 0.0), c + vec2(-2.0, 3.5)]
+    };
+    p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+/// WCAG relative luminance.
+fn luminance(c: Color32) -> f32 {
+    let lin = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// WCAG contrast ratio of two colours.
+fn contrast(a: Color32, b: Color32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The text colour for a folder's colour fill: black or white, whichever reads better. One of the two always
+/// reaches 4.5:1 on any fill (at worst about 4.58:1, on a mid grey), which the theme's near-black text doesn't.
+fn ink_on(fill: Color32) -> Color32 {
+    if contrast(fill, Color32::BLACK) >= contrast(fill, Color32::WHITE) { Color32::BLACK } else { Color32::WHITE }
 }
 
 /// Format of the destination a track's output feeds (the main mix, a bus, or stereo).
@@ -69,6 +291,12 @@ fn output_format(app: &SoundApp, track: &Track) -> ChannelFormat {
         Route::Bus(b) => s.bus(*b).map_or(ChannelFormat::Stereo, |b| b.format),
         _ => ChannelFormat::Stereo,
     }
+}
+
+/// Whether the strip pans a track with the surround panner, because its output is multichannel, instead of the stereo pans.
+pub(crate) fn surround_panned(app: &SoundApp, track: &Track) -> bool {
+    let out_fmt = output_format(app, track);
+    out_fmt.channels() > 2 && !out_fmt.is_ambisonic() && !matches!(track.kind, TrackKind::Master | TrackKind::Vca) && track.channels() <= 2
 }
 
 /// Speaker dots of a format, placed on the panner square.
@@ -83,24 +311,6 @@ fn panner_speakers(fmt: ChannelFormat) -> Vec<PannerSpeaker> {
             PannerSpeaker { label: s.label(), x, y, height: s.is_height() }
         })
         .collect()
-}
-
-/// Ballistic per-channel meter levels for multichannel strips, kept in egui memory.
-fn channel_levels(ui: &Ui, key: (&str, u64), peaks: &[f32], n: usize) -> Vec<f32> {
-    let id = egui::Id::new(key);
-    let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.25);
-    let fall = 10f32.powf(-26.0 * dt / 20.0);
-    let mut lv: Vec<f32> = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-    lv.resize(n, 0.0);
-    for (i, l) in lv.iter_mut().enumerate() {
-        let p = peaks.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
-        *l = if p >= *l { p } else { (*l * fall).max(p) };
-        if *l < 1e-5 {
-            *l = 0.0;
-        }
-    }
-    ui.data_mut(|d| d.insert_temp(id, lv.clone()));
-    lv
 }
 
 /// Pro Tools' names for sections in narrow strips, and in any strip too narrow for the full ones.
@@ -122,74 +332,227 @@ fn short_label(text: &str) -> &str {
 fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
     let p = ui.painter();
     let color = Tokens::current().section_label;
-    let text = if narrow { short_label(text) } else { text };
-    let mut galley = p.layout_no_wrap(text.to_owned(), bold(10.0), color);
+    let source = text;
+    let short = crate::localization::text(short_label(source));
+    let text = crate::localization::text(source);
+    let label = if narrow { short } else { text };
+    let mut galley = p.layout_no_wrap(label.to_owned(), bold(10.0), color);
     if galley.size().x > r.width() - 8.0 {
-        galley = p.layout_no_wrap(short_label(text).to_owned(), bold(10.0), color);
+        galley = p.layout_no_wrap(short.to_owned(), bold(10.0), color);
     }
     p.galley(Align2::CENTER_CENTER.anchor_size(pos2(r.center().x, r.min.y + 7.0), galley.size()).min, galley, color);
 }
 
-pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
-    match r {
-        Route::None => "no output".into(),
-        Route::Main => app.engine.session().outputs.first().map_or_else(|| "Out 1-2".into(), |o| o.name.clone()),
-        Route::Bus(b) => app.engine.session().bus(*b).map_or_else(|| "bus?".into(), |b| b.name.clone()),
-        Route::Hardware(h) => h.clone(),
+/// Draw one mixer channel strip: preamp, instrument, object, insert and send sections, EQ curve, routing, fader and
+/// meters, with its interactions.
+/// The height of the strip's footer: volume readout and name plate.
+const STRIP_FOOT_H: f32 = 64.0;
+/// The least height of a strip's fader.
+const MIN_FADER_H: f32 = 120.0;
+/// How many lines of a track's comments the box at the foot of its strip shows.
+const COMMENTS_ROWS: usize = 6;
+/// The comments box's padding around its text.
+const COMMENTS_MARGIN: egui::Margin = egui::Margin::symmetric(4, 2);
+
+/// The comments box's text font.
+fn comments_font() -> egui::FontId {
+    regular(10.0)
+}
+
+/// The height of one line in the comments box: its font's row height plus the theme's extra line spacing, as the
+/// text editor lays it out.
+fn comments_line_h(ui: &Ui) -> f32 {
+    ui.fonts_mut(|f| f.row_height(&comments_font())) + ui.spacing().extra_text_line_spacing
+}
+
+/// The height of the comments box at the foot of a strip, under the name plate: `COMMENTS_ROWS` lines of its
+/// font, laid out as the editor lays them out (each line rounded to whole pixels), and its padding, so it shows as
+/// many whole lines at any text size and interface scale.
+fn comments_box_h(ui: &Ui) -> f32 {
+    let mut job = egui::text::LayoutJob::simple("\n".repeat(COMMENTS_ROWS - 1), comments_font(), Color32::PLACEHOLDER, f32::INFINITY);
+    job.keep_trailing_whitespace = true;
+    let line_h = comments_line_h(ui);
+    for section in &mut job.sections {
+        section.format.line_height = Some(line_h);
+    }
+    ui.fonts_mut(|f| f.layout_job(job)).size().y + COMMENTS_MARGIN.sum().y
+}
+
+/// One mixer strip's geometry and settings, shared by its sections.
+struct StripCtx<'a> {
+    track: &'a Track,
+    id: TrackId,
+    /// The folders the track sits in, outermost first, as `content` read them for the frames.
+    chain: &'a [TrackId],
+    /// The whole column, and `r`, the part of it the controls are laid out in: less the room the lines of folders
+    /// nested past the margin take.
+    column: Rect,
+    r: Rect,
+    x0: f32,
+    inner_w: f32,
+    narrow: bool,
+    selected: bool,
+    views: Vec<String>,
+    all: bool,
+    /// The comments box's height, from [`comments_box_h`].
+    comments_box_h: f32,
+}
+
+impl StripCtx<'_> {
+    /// Whether the mixer shows the section named `view`.
+    fn shows(&self, view: &str) -> bool {
+        self.all || self.views.iter().any(|x| x == view)
+    }
+
+    /// How much the comments box adds to the strip's footer: the box and the gap above it, when the Mix shows it.
+    fn comments_h(&self) -> f32 {
+        if self.shows("comments") { self.comments_box_h + 4.0 } else { 0.0 }
+    }
+
+    /// The height of the strip's footer under the fader: volume readout, name plate and, when shown, comments.
+    fn foot_h(&self) -> f32 {
+        STRIP_FOOT_H + self.comments_h()
     }
 }
 
-pub(crate) fn input_name(app: &SoundApp, track: &Track) -> String {
-    if track.kind.has_playlist() && track.mixer.input == Route::None { "In 1".to_string() } else { route_name(app, &track.mixer.input) }
+struct StripLayout {
+    column: Rect,
+    needed: f32,
+    comments: Option<(egui::Id, Rect)>,
 }
 
-/// The input or output menu under `resp`. It closes only on a click outside, so its bus search
-/// field can be typed in.
-pub(crate) fn route_popup(app: &mut SoundApp, resp: &egui::Response, id: TrackId, input: bool) {
-    egui::Popup::menu(resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| route_menu(app, ui, id, input));
-}
-
-fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapshot>) {
+/// Returns the strip's `h` tall column and the height its controls need: the sections above the fader, the fader's
+/// least height and the footer. The track sits in the folders `chain`. Its controls keep `deep_top` clear above and
+/// below them for the lines of folders nested past the margin, and a strip nested past it is wider by its own.
+fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, chain: &[TrackId], scroll_here: bool, deep_top: f32, h: f32) -> StripLayout {
     let t = Tokens::current();
     let session = app.engine.session_arc();
-    let Some(track) = session.track(id) else { return };
+    let Some(track) = session.track(id) else { return StripLayout { column: Rect::NOTHING, needed: 0.0, comments: None } };
     let narrow = app.ui.narrow_mix;
-    let w = strip_width(narrow);
-    let h = ui.available_height().max(560.0);
-    let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+    let deep_side = chain.len().saturating_sub(MARGIN_LEVELS) as f32 * FRAME_STEP;
+    let (column, _) = ui.allocate_exact_size(vec2(strip_width(narrow) + 2.0 * deep_side, h), Sense::hover());
+    let r = column.shrink2(vec2(deep_side, deep_top));
+    if scroll_here {
+        // egui stops `item_spacing` short of the edge (the scroll area's, not the strips' 1 pt),
+        // which would leave a sliver of the previous strip showing.
+        let margin = ui.ctx().global_style().spacing.item_spacing.x;
+        ui.scroll_to_rect(column.translate(vec2(margin, 0.0)), Some(egui::Align::Min));
+    }
     let selected = app.engine.session().edit.selected_tracks.contains(&id);
     let bg = if selected { t.strip_selected } else { t.strip_bg };
-    vgradient(ui.painter(), r, shade(bg, 0.06), bg);
-    ui.painter().vline(r.min.x + 0.5, r.y_range(), Stroke::new(1.0, t.edge_light));
-    let mut y = r.min.y + 4.0;
-    let inner_w = w - 8.0;
-    let x0 = r.min.x + 4.0;
+    vgradient(ui.painter(), column, shade(bg, 0.06), bg);
+    ui.painter().vline(column.min.x + 0.5, column.y_range(), Stroke::new(1.0, t.edge_light));
+    if track.is_folder() {
+        // A folder's strip carries its colour more strongly than its members': a bar across its top, and its
+        // comments and name filled with it.
+        ui.painter().rect_filled(Rect::from_min_size(column.min, vec2(column.width(), FOLDER_BAR_H)), 0.0, rgb(track.color));
+    }
+    let mut y = r.min.y + STRIP_MARGIN;
+    let inner_w = r.width() - 2.0 * STRIP_MARGIN;
+    let x0 = r.min.x + STRIP_MARGIN;
     let views = app.ui.mix_views.clone();
-    let has = |v: &str| views.iter().any(|x| x == v);
-    let all = has("all");
+    let all = views.iter().any(|x| x == "all");
+    let cx = StripCtx { track, id, chain, column, r, x0, inner_w, narrow, selected, views, all, comments_box_h: comments_box_h(ui) };
     // Preamp, instrument and object rows keep their height on every strip so sections line up;
     // their controls only appear on tracks with an input.
-    let has_input = matches!(track.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi);
-    if all || has("mic_preamps") {
-        // Input gain stage ahead of the inserts (the track's trim).
+    y = preamp_section(app, ui, &cx, y);
+    y = instrument_section(app, ui, &cx, y);
+    y = object_section(app, ui, &cx, y);
+    y = slot_sections(app, ui, &cx, y);
+    y = eq_section(ui, &cx, y);
+    y = io_section(app, ui, &cx, y);
+    y = group_selector(app, ui, &cx, y);
+    y = pan_section(app, ui, &cx, y);
+    y = toggle_rows(app, ui, &cx, y);
+    let needed = y - column.min.y + MIN_FADER_H + cx.foot_h() + deep_top;
+    fader_and_meter(app, ui, &cx, y);
+    name_and_readout(app, ui, &cx);
+    // Drawn last so keyboard focus reaches it after the fader and the volume readout, as it sits under them.
+    let comments = comments_section(app, ui, &cx);
+    StripLayout { column, needed, comments }
+}
+
+/// Input gain stage ahead of the inserts (the track's trim). Only audio tracks have an input to trim:
+/// instrument and MIDI tracks take MIDI in. Other strips keep the row's height, empty, so sections line up.
+fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
+    let StripCtx { track, id, narrow, x0, inner_w, .. } = *cx;
+    let t = Tokens::current();
+    if cx.shows("mic_preamps") {
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 34.0));
         inset(ui.painter(), sec, t.strip_section);
-        section_label(ui, sec, "PREAMP", narrow);
-        if has_input {
-            let kr = Rect::from_min_size(pos2(x0 + 6.0, sec.min.y + 15.0), vec2(inner_w - 12.0, 16.0));
+        if track.kind == TrackKind::Audio {
+            section_label(ui, sec, "PREAMP", narrow);
+            // The row of the strip's other sections, drawn as the volume readout: the value in the
+            // readout colour on its dark box. It still drags, and a click types a value.
+            let kr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
+            inset(ui.painter(), kr, t.counter_bg);
             let mut db = track.mixer.trim_db;
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
-            let resp = c.add_sized(kr.size(), egui::DragValue::new(&mut db).range(-24.0..=24.0).speed(0.1).suffix(" dB").max_decimals(1));
+            readout_style(c.style_mut(), t.counter_text);
+            let resp = c
+                .add_sized(kr.size(), egui::DragValue::new(&mut db).range(-24.0..=24.0).speed(0.1).suffix(" dB").max_decimals(1))
+                // Starts with the row's visible label, in the interface language.
+                .accessible_name(format!(
+                    "{}, {}, {} (dB)",
+                    crate::localization::text("PREAMP"),
+                    crate::localization::text("Input Trim"),
+                    track.name
+                ));
             if resp.changed() {
                 let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &format!("trim:{}", id.0));
             }
             if resp.drag_stopped() || resp.lost_focus() {
                 app.engine.end_merge();
             }
+        } else if track.mixer.trim_db != 0.0 && !matches!(track.kind, TrackKind::Master | TrackKind::Vca) {
+            // No input to trim, but a trim saved on this track (by an older session) still sets its
+            // level: show it, and let it go back to 0 dB, rather than change the mix unseen. The
+            // mixer reads no trim on a Master or VCA strip, so those show none.
+            section_label(ui, sec, "PREAMP", narrow);
+            let kr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
+            inset(ui.painter(), kr, t.counter_bg);
+            // The signed amount is the visible label, so it shows whole in a narrow strip; the
+            // name starts with it and adds the action, and the hover help says both.
+            let db = format!("{:+.1}", track.mixer.trim_db);
+            let shown = format!("{db} dB");
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
+            readout_style(c.style_mut(), t.counter_text);
+            let resp = c
+                .add_sized(kr.size(), egui::Button::new(shown.as_str()).truncate())
+                .accessible_name(format!("{shown}, {}, {}", crate::localization::text("reset PREAMP trim"), track.name))
+                .on_hover_text(crate::localized_format!(
+                    "This track has no input to trim, but its saved trim of {db} dB still sets its level. Click to set it to 0 dB.",
+                    db = db.as_str()
+                ));
+            if resp.clicked() {
+                let _ = app.run("mix.trim", json!({"tracks": [id.0], "db": 0.0}));
+            }
         }
         y = sec.max.y + 4.0;
     }
-    if all || has("instruments") {
+    y
+}
+
+/// A value widget drawn on a readout box: no fill of its own in any state, so the box shows through,
+/// the value in `text` in the readout's font. Hover and focus keep egui's outline, so the keyboard
+/// focus stays visible.
+fn readout_style(style: &mut egui::Style, text: Color32) {
+    style.override_font_id = Some(regular(9.0));
+    style.visuals.override_text_color = Some(text);
+    let w = &mut style.visuals.widgets;
+    for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+        state.bg_fill = Color32::TRANSPARENT;
+        state.weak_bg_fill = Color32::TRANSPARENT;
+    }
+    w.inactive.bg_stroke = Stroke::NONE;
+    style.visuals.extreme_bg_color = Color32::TRANSPARENT;
+}
+
+/// The instrument slot.
+fn instrument_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
+    let StripCtx { track, narrow, x0, inner_w, .. } = *cx;
+    let t = Tokens::current();
+    if cx.shows("instruments") {
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 34.0));
         inset(ui.painter(), sec, t.strip_section);
         section_label(ui, sec, "INSTRUMENT", narrow);
@@ -199,31 +562,48 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
             _ if track.kind == TrackKind::Instrument => instrument_slot(app, ui, track, sr),
             Some(k) => insert_slot(app, ui, track, k, sr),
             None if track.kind == TrackKind::Midi => {
-                ui.painter().text(sr.center(), Align2::CENTER_CENTER, "MIDI in: all", regular(9.0), t.text_dim);
+                ui.painter().text(sr.center(), Align2::CENTER_CENTER, crate::localization::text("MIDI in: all"), regular(9.0), t.text_dim);
             }
             None => {}
         }
         y = sec.max.y + 4.0;
     }
-    if all || has("object") {
+    y
+}
+
+/// The object/bed switch.
+fn object_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
+    let StripCtx { track, id, x0, inner_w, .. } = *cx;
+    let has_input = matches!(track.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi);
+    if cx.shows("object") {
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 20.0));
         if has_input {
             let on = app.engine.session().edit.flag(&format!("object.{}", id.0));
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(sec));
-            let label = egui::RichText::new(if on { "OBJECT" } else { "BED" }).font(bold(9.0));
-            if c.add_sized(sec.size(), egui::Button::new(label).selected(on)).on_hover_text("Route as an immersive object or to the bed").clicked() {
+            let label = egui::RichText::new(crate::localization::text(if on { "OBJECT" } else { "BED" })).font(bold(9.0));
+            if c.add_sized(sec.size(), egui::Button::new(label).selected(on))
+                .on_hover_text(crate::localization::text("Route as an immersive object or to the bed"))
+                .clicked()
+            {
                 let _ = app.run("track.object", json!({"tracks": [id.0], "object": !on}));
             }
         }
         y = sec.max.y + 4.0;
     }
+    y
+}
+
+/// The insert and send sections.
+fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
+    let StripCtx { track, narrow, x0, inner_w, .. } = *cx;
+    let t = Tokens::current();
     for (key, title, off, is_send) in [
         ("inserts_ae", "INSERTS A-E", 0usize, false),
         ("inserts_fj", "INSERTS F-J", 5, false),
         ("sends_ae", "SENDS A-E", 0, true),
         ("sends_fj", "SENDS F-J", 5, true),
     ] {
-        if !(all || has(key)) {
+        if !cx.shows(key) {
             continue;
         }
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 16.0 + 5.0 * 17.0));
@@ -239,7 +619,14 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
         }
         y = sec.max.y + 4.0;
     }
-    if all || has("eq_curve") {
+    y
+}
+
+/// The EQ curve.
+fn eq_section(ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
+    let StripCtx { track, x0, inner_w, .. } = *cx;
+    let t = Tokens::current();
+    if cx.shows("eq_curve") {
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 40.0));
         ui.painter().rect_filled(sec, 2.0, Color32::from_rgb(14, 18, 22));
         let eq = track.mixer.inserts.iter().flatten().find(|i| i.plugin == "eq_7band" || i.plugin == "eq_1band");
@@ -268,32 +655,160 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
         }
         y = sec.max.y + 4.0;
     }
-    if all || has("comments") {
-        let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 44.0));
+    y
+}
+
+/// Draw the comments field under the name plate and return its fixed box for focus reveal.
+fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) -> Option<(egui::Id, Rect)> {
+    let StripCtx { track, id, narrow, x0, inner_w, r, .. } = *cx;
+    if cx.shows("comments") {
+        // `name_and_readout` raises the footer by `comments_h`, so its name plate ends 8 pt above that raised
+        // bottom: the box starts 4 pt under the plate and ends 8 pt above the strip's foot, over the colour band.
+        let sec = Rect::from_min_size(pos2(x0, r.max.y - cx.comments_h() - 4.0), vec2(inner_w, cx.comments_box_h));
         let mut c = track.comments.clone();
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sec));
-        let hint = if narrow { "" } else { "comments" };
-        if child.add(egui::TextEdit::multiline(&mut c).desired_width(inner_w).desired_rows(2).hint_text(hint).font(regular(10.0))).changed() {
+        // A multiline editor grows with its text: it scrolls inside the box instead of drawing over the colour band.
+        child.set_clip_rect(sec.intersect(ui.clip_rect()));
+        let mut hint = egui::RichText::new(if narrow { "" } else { crate::localization::text("comments") });
+        if track.is_folder() {
+            // A folder's comments box is filled with its colour, its text and caret in whichever of black or white reads.
+            let fill = rgb(track.color);
+            let ink = ink_on(fill);
+            let v = child.visuals_mut();
+            v.extreme_bg_color = fill;
+            v.text_edit_bg_color = Some(fill);
+            v.override_text_color = Some(ink);
+            // The caret too, or it can vanish against the fill.
+            v.text_cursor.stroke.color = ink;
+            hint = hint.color(ink);
+        }
+        let edit_id = ui.scope_id().with(("mix-comments-edit", id.0));
+        // Out of the editor, a comment longer than the box ends in an ellipsis on its last line; while it is
+        // being edited the whole text is laid out and scrolls inside the box.
+        let editing = ui.memory(|m| m.has_focus(edit_id));
+        let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| comments_layout(ui, text.as_str(), wrap_width, !editing);
+        let field = egui::ScrollArea::vertical()
+            .id_salt(("mix-comments", id.0))
+            .max_height(sec.height())
+            // The scroll area's default least height (64 pt) is taller than the box, and would hide its last line.
+            .min_scrolled_height(sec.height())
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                // Read the stored selection before the editor sees the shortened text: it clamps a caret left in
+                // the hidden lines to the last one that shows.
+                let before = egui::text_edit::TextEditState::load(ui.ctx(), edit_id).and_then(|s| s.cursor.char_range());
+                let mut out = egui::TextEdit::multiline(&mut c)
+                    .id(edit_id)
+                    .desired_width(inner_w)
+                    .desired_rows(COMMENTS_ROWS)
+                    .margin(COMMENTS_MARGIN)
+                    .hint_text(hint)
+                    .font(comments_font())
+                    .layouter(&mut layouter)
+                    .show(ui);
+                // The click that starts editing was placed on the shortened text, where a point past the ellipsis
+                // maps into the hidden lines: place the clicked end on the whole text, which shows from now on. A
+                // Shift-click keeps the end it selects from, where it was on the whole text. A plain click leaves the
+                // editor a bare caret, so a range here is the word or line a double- or triple-click selected. The
+                // editor found it from a point on the shortened text, so it is kept only when it holds the point
+                // clicked on the whole text; past the ellipsis it would be a hidden word, so the caret goes to that point.
+                if let Some(at) = out.response.interact_pointer_pos().filter(|_| !editing && out.response.has_focus()) {
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    let full = comments_layout(ui, &c, out.galley.job.wrap.max_width, false);
+                    let clicked = full.cursor_from_pos(at - out.galley_pos);
+                    let holds_click = |r: egui::text::CCursorRange| {
+                        let [lo, hi] = r.sorted_cursors();
+                        !r.is_empty() && (lo.index..=hi.index).contains(&clicked.index)
+                    };
+                    let range = match (before.or(out.state.cursor.char_range()), out.state.cursor.char_range()) {
+                        (Some(r), _) if shift => Some(egui::text::CCursorRange::two(r.secondary, clicked)),
+                        (_, Some(selected)) if holds_click(selected) => None,
+                        _ => Some(egui::text::CCursorRange::one(clicked)),
+                    };
+                    if let Some(range) = range {
+                        out.state.cursor.set_char_range(Some(range));
+                        out.state.store(ui.ctx(), edit_id);
+                    }
+                }
+                crate::widgets::named_text_field(out.response.response, &crate::localized_format!("Comments for {}", track.name))
+            })
+            .inner;
+        if field.changed() {
             let _ = app.engine.execute_merged("track.comments", &json!({"track": id.0, "comments": c}), &format!("comments:{}", id.0));
         }
-        y = sec.max.y + 4.0;
+        return Some((field.id, sec));
     }
-    if all || has("io") {
+    None
+}
+
+/// A comment laid out as the comments box shows it: in rows of the box's line height, `capped` to the box's six,
+/// the last ending in an ellipsis when there is more.
+fn comments_layout(ui: &Ui, text: &str, wrap_width: f32, capped: bool) -> std::sync::Arc<egui::Galley> {
+    let color = ui.visuals().override_text_color.unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), comments_font(), color, wrap_width);
+    job.keep_trailing_whitespace = true;
+    let line_h = comments_line_h(ui);
+    for section in &mut job.sections {
+        section.format.line_height = Some(line_h);
+    }
+    if capped {
+        job.wrap.max_rows = COMMENTS_ROWS;
+        job.wrap.overflow_character = Some('…');
+    }
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
+/// Whether a track shows an input selector. A master fader has no input of its own:
+/// it only shows the output of the path it controls.
+pub(crate) fn has_input_selector(kind: TrackKind) -> bool {
+    kind != TrackKind::Master
+}
+
+/// Input (except on master faders), output and automation mode selectors.
+fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
+    let StripCtx { track, id, narrow, x0, inner_w, .. } = *cx;
+    let t = Tokens::current();
+    if cx.shows("io") {
+        let has_input = has_input_selector(track.kind);
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 16.0 + 2.0 * 18.0 + 30.0));
         inset(ui.painter(), sec, t.strip_section);
         section_label(ui, sec, "I / O", narrow);
         let in_r = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 15.0), vec2(inner_w - 4.0, 16.0));
-        let out_r = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 33.0), vec2(inner_w - 4.0, 16.0));
-        let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-input", id.0)).max_rect(in_r));
-        let resp = selector_box(&mut c, in_r.width(), in_r.height(), &input_name(app, track), t.text);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Input"));
-        route_popup(app, &resp, id, true);
+        let out_r = if has_input { Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 33.0), vec2(inner_w - 4.0, 16.0)) } else { in_r };
+        if has_input {
+            let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-input", id.0)).max_rect(in_r));
+            let input = input_name(app, track);
+            let resp = selector_box_named(
+                &mut c,
+                in_r.width(),
+                in_r.height(),
+                &input,
+                t.text,
+                SelectorLabels {
+                    name: &crate::localized_format!("Input for {}", track.name),
+                    value: &input,
+                    tooltip: crate::localization::text("Input"),
+                },
+            );
+            route_popup(app, &resp, id, true);
+        }
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-output", id.0)).max_rect(out_r));
-        let resp = selector_box(&mut c, out_r.width(), out_r.height(), &route_name(app, &track.mixer.output), t.text);
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, "Output"));
+        let output = route_name(app, &track.mixer.output);
+        let resp = selector_box_named(
+            &mut c,
+            out_r.width(),
+            out_r.height(),
+            &output,
+            t.text,
+            SelectorLabels {
+                name: &crate::localized_format!("Output for {}", track.name),
+                value: &output,
+                tooltip: crate::localization::text("Output"),
+            },
+        );
         route_popup(app, &resp, id, false);
         // Automation mode.
-        let am_r = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 51.0), vec2(inner_w - 4.0, 16.0));
+        let am_r = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 15.0 + 2.0 * 18.0), vec2(inner_w - 4.0, 16.0));
         ui.painter().text(pos2(am_r.center().x, am_r.min.y - 1.0), Align2::CENTER_BOTTOM, "", regular(9.0), t.text_dim);
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(am_r));
         let mode = track.mixer.automation_mode;
@@ -304,36 +819,68 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
         } else {
             t.auto_write
         };
-        let full_label = format!("auto {}", mode.label());
+        let full_label = crate::localized_format!("auto {}", crate::localization::text(mode.label()));
         let label = if mode == soundz_model::AutomationMode::TouchLatch {
-            if narrow { "t/l" } else { mode.label() }
+            if narrow { "t/l" } else { crate::localization::text(mode.label()) }
         } else if narrow {
-            mode.label()
+            crate::localization::text(mode.label())
         } else {
             &full_label
         };
-        let resp = selector_box_with_tooltip(&mut c, am_r.width(), am_r.height(), label, col, &full_label);
+        let resp = selector_box_named(
+            &mut c,
+            am_r.width(),
+            am_r.height(),
+            label,
+            col,
+            SelectorLabels { name: &crate::localized_format!("Automation mode for {}", track.name), value: &full_label, tooltip: &full_label },
+        );
         egui::Popup::menu(&resp).show(|ui| {
             for m in soundz_model::AutomationMode::ALL {
-                if ui.selectable_label(m == mode, m.label()).clicked() {
+                if ui.selectable_label(m == mode, crate::localization::text(m.label())).clicked() {
                     let _ = app.run("mix.automation_mode", json!({"track": id.0, "mode": m.label()}));
                 }
             }
         });
         y = sec.max.y + 4.0;
     }
+    y
+}
+
+/// The group selector.
+fn group_selector(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
+    let StripCtx { track, id, narrow, x0, inner_w, .. } = *cx;
+    let t = Tokens::current();
     // Group selector.
     let no_group = if narrow { "nogrp" } else { "no group" };
-    let gname = app.engine.session().groups.iter().find(|g| g.members.contains(&id)).map_or(no_group.to_string(), |g| g.name.clone());
+    let gname = app
+        .engine
+        .session()
+        .groups
+        .iter()
+        .find(|g| g.members.contains(&id))
+        .map_or(crate::localization::text(no_group).to_string(), |g| g.name.clone());
     let gr = Rect::from_min_size(pos2(x0 + 2.0, y), vec2(inner_w - 4.0, 16.0));
     let mut c = ui.new_child(egui::UiBuilder::new().max_rect(gr));
-    let _ = selector_box(&mut c, gr.width(), gr.height(), &gname, t.text_dim);
+    let _ = selector_box_named(
+        &mut c,
+        gr.width(),
+        gr.height(),
+        &gname,
+        t.text_dim,
+        SelectorLabels { name: &crate::localized_format!("Group for {}", track.name), value: &gname, tooltip: crate::localization::text("Group") },
+    );
     y += 22.0;
+    y
+}
+
+/// Pan: a surround panner when the output is multichannel, else the stereo knobs.
+fn pan_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
+    let StripCtx { track, id, x0, inner_w, .. } = *cx;
+    let t = Tokens::current();
     // Pan: a surround panner when the output is multichannel, else the stereo knobs.
     let out_fmt = output_format(app, track);
-    let surround_out =
-        out_fmt.channels() > 2 && !out_fmt.is_ambisonic() && !matches!(track.kind, TrackKind::Master | TrackKind::Vca) && track.channels() <= 2;
-    if surround_out {
+    if surround_panned(app, track) {
         let size = (inner_w - 4.0).min(88.0);
         let sp = track.mixer.surround.unwrap_or_else(|| {
             SurroundPan::from_stereo(if track.mixer.pan.len() == 1 { track.mixer.pan.first().copied().unwrap_or(0.0) } else { 0.0 })
@@ -367,16 +914,34 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
                 let _ = app.engine.execute_merged("mix.pan", &json!({"track": id.0, "pan": v, "index": i}), &format!("pan:{}:{i}", id.0));
             }
             let _ = resp;
-            let pr = Rect::from_center_size(pos2(cx, y + 42.0), vec2(ks + 8.0, 13.0));
+            // Two readouts side by side stay inside the controls' width, clear of the margin folder frames run in.
+            let pr = Rect::from_center_size(pos2(cx, y + 42.0), vec2((ks + 8.0).min(inner_w / n as f32 - 2.0), 13.0));
             inset(ui.painter(), pr, t.counter_bg);
-            let (_, entered) =
-                editable_readout(ui, pr, ui.id().with(("pan-value", id.0, i)), &pan_text(v), &format!("{:.0}", v * 100.0), parse_pan, 0.0);
+            let (_, entered) = editable_readout(
+                ui,
+                pr,
+                ui.scope_id().with(("pan-value", id.0, i)),
+                Readout {
+                    name: &crate::localized_format!("{} pan {}", track.name, i + 1),
+                    display: &pan_text(v),
+                    edit_initial: &format!("{:.0}", v * 100.0),
+                    parse: parse_pan,
+                    reset: 0.0,
+                },
+            );
             if let Some(v) = entered {
                 let _ = app.engine.execute_merged("mix.pan", &json!({"track": id.0, "pan": v, "index": i}), &format!("pan:{}:{i}", id.0));
             }
         }
         y += 54.0;
     }
+    y
+}
+
+/// Rec / Input / Solo / Mute.
+fn toggle_rows(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
+    let StripCtx { track, id, x0, inner_w, .. } = *cx;
+    let t = Tokens::current();
     // Rec / Input / Solo / Mute.
     let bw = (inner_w - 6.0) / 2.0;
     let mut row = ui.new_child(
@@ -384,10 +949,12 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
     );
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind.has_playlist() {
-        if text_toggle(&mut row, vec2(bw, 18.0), "I", track.mixer.input_monitor, t.input, "Input monitoring").clicked() {
+        let input_label = crate::localized_format!("Input monitoring for {}", track.name);
+        if text_toggle(&mut row, vec2(bw, 18.0), "I", track.mixer.input_monitor, t.input, &input_label).clicked() {
             let _ = app.run("mix.input_monitor", json!({"track": id.0}));
         }
-        if rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, "Record enable").clicked() {
+        let record_label = crate::localized_format!("Record enable for {}", track.name);
+        if rec_toggle(&mut row, vec2(bw, 18.0), track.mixer.record_arm, &record_label).clicked() {
             let _ = app.run("mix.record_arm", json!({"track": id.0}));
         }
     }
@@ -397,20 +964,32 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
     );
     row.spacing_mut().item_spacing.x = 6.0;
     if track.kind != TrackKind::Master {
-        if text_toggle(&mut row, vec2(bw, 18.0), "S", track.mixer.solo, t.solo, "Solo").clicked() {
-            let _ = app.run("mix.solo", json!({"track": id.0}));
+        let solo_label = crate::localized_format!("Solo for {}", track.name);
+        let solo = text_toggle(&mut row, vec2(bw, 18.0), "S", track.mixer.solo, t.solo, &solo_label);
+        if track.mixer.solo_safe {
+            crate::solo_mute::mark_solo_safe(&row, &solo, track.mixer.solo);
         }
-        if text_toggle(&mut row, vec2(bw, 18.0), "M", track.mixer.mute, t.mute, "Mute").clicked() {
-            let _ = app.run("mix.mute", json!({"track": id.0}));
+        if solo.clicked() {
+            crate::solo_mute::solo_click(app, id, row.input(|i| i.modifiers));
+        }
+        let mute_label = crate::localized_format!("Mute for {}", track.name);
+        if text_toggle(&mut row, vec2(bw, 18.0), "M", track.mixer.mute, t.mute, &mute_label).clicked() {
+            crate::solo_mute::mute_click(app, id, row.input(|i| i.modifiers));
         }
     }
     y += 26.0;
+    y
+}
+
+/// The fader and its meter.
+fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
+    let StripCtx { track, id, narrow, x0, inner_w, r, .. } = *cx;
+    let t = Tokens::current();
     // Fader + meter.
-    let bottom_h = 64.0;
-    let fh = (r.max.y - bottom_h - y).max(120.0);
+    let fh = (r.max.y - cx.foot_h() - y).max(MIN_FADER_H);
     let wide_meter = (if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format }).channels() > 2;
     let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.6 }, fh));
-    if let Some(db) = fader(ui, fr, track.mixer.volume_db, ui.id().with(("fader", id.0))) {
+    if let Some(db) = fader(ui, fr, track.mixer.volume_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name)) {
         app.gesture = Some(crate::Gesture::Fader { track: id, start_db: track.mixer.volume_db });
         let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
     }
@@ -425,10 +1004,10 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
     let chans = if track.kind == TrackKind::Master { 2 } else { track.channels().min(2) };
     if all_chans > 2 {
         // One bar per channel, labelled (L R C LFE …).
-        let peaks = snap.and_then(|s| s.tracks.get(&id)).map(|m| m.peaks.as_slice()).unwrap_or(&[]);
-        let lv = channel_levels(ui, ("mc_meter", id.0), peaks, all_chans);
         let labels: Vec<String> = (0..all_chans).map(|c| strip_fmt.channel_label(c)).collect();
-        multi_meter(ui, mr, &lv, &labels, md.clip);
+        let level = md.level.get(..all_chans).unwrap_or_default();
+        let hold = md.hold.get(..all_chans).unwrap_or_default();
+        multi_meter(ui, mr, level, hold, &labels, md.clip);
     } else if chans >= 2 {
         let mw = mr.width() / 2.0 - 1.0;
         meter(ui, Rect::from_min_size(mr.min, vec2(mw, mr.height())), md.level[0], md.hold[0], md.clip);
@@ -436,20 +1015,39 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
     } else {
         meter(ui, mr, md.level[0], md.hold[0], md.clip);
     }
+    if crate::widgets::clip_light(ui, mr, ui.scope_id().with(("clip_light", id.0)), md.clip, &track.name) {
+        let _ = app.run("track.clear_clip_indicators", json!({}));
+    }
     if md.gr > 0.1 {
         ui.painter().text(pos2(mr.center().x, mr.min.y - 3.0), Align2::CENTER_BOTTOM, format!("-{:.0}", md.gr), regular(8.0), t.meter_yellow);
     }
-    // Volume readout and name.
-    let vr = Rect::from_min_size(pos2(x0 + 4.0, r.max.y - bottom_h + 4.0), vec2(inner_w - 8.0, 15.0));
+}
+
+/// Volume readout, kind label and name plate.
+fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
+    let StripCtx { track, id, chain, column, x0, inner_w, r, selected, .. } = *cx;
+    let t = Tokens::current();
+    // Volume readout and name, raised over the comments box when it shows.
+    let bottom = r.max.y - cx.comments_h();
+    let mut vr = Rect::from_min_size(pos2(x0 + 4.0, bottom - STRIP_FOOT_H + 4.0), vec2(inner_w - 8.0, 15.0));
+    if track.is_folder() {
+        // The folder button sits beside the readout, which gives it room.
+        let br = Rect::from_min_size(pos2(vr.max.x - FOLDER_BUTTON_W, vr.min.y), vec2(FOLDER_BUTTON_W, vr.height()));
+        vr.max.x = br.min.x - 2.0;
+        folder_button(app, ui, track, br, if selected { t.strip_selected } else { t.strip_bg });
+    }
     inset(ui.painter(), vr, t.counter_bg);
     let (_, entered) = editable_readout(
         ui,
         vr,
-        ui.id().with(("volume-value", id.0)),
-        &db_text(track.mixer.volume_db),
-        &format!("{:.1}", track.mixer.volume_db),
-        parse_db,
-        0.0,
+        ui.scope_id().with(("volume-value", id.0)),
+        Readout {
+            name: &crate::localized_format!("{} volume", track.name),
+            display: &db_text(track.mixer.volume_db),
+            edit_initial: &format!("{:.1}", track.mixer.volume_db),
+            parse: parse_db,
+            reset: 0.0,
+        },
     );
     if let Some(db) = entered {
         let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &format!("fader:{}", id.0));
@@ -464,840 +1062,132 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, snap: Option<&MeterSnapsh
         TrackKind::Folder => "folder",
         TrackKind::Video => "video",
     };
-    ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, kind, regular(9.5), t.text_dim);
-    let nr = Rect::from_min_size(pos2(x0, r.max.y - 26.0), vec2(inner_w, 18.0));
-    ui.painter().rect(
-        nr,
-        CornerRadius::same(2),
-        if selected { t.name_field_sel } else { t.name_field },
-        Stroke::new(1.0, Color32::BLACK),
-        StrokeKind::Inside,
-    );
-    ui.painter().with_clip_rect(nr).text(nr.center(), Align2::CENTER_CENTER, &track.name, bold(12.0), t.text_dark);
-    let nresp = ui.interact(nr, ui.id().with(("strip_name", id.0)), Sense::click());
+    ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);
+    let nr = Rect::from_min_size(pos2(x0, bottom - 26.0), vec2(inner_w, 18.0));
+    // A folder's name plate keeps its colour when selected: a ring inside it in the text's colour, which reaches
+    // 4.5:1 on the fill, marks the selection instead, so it shows by shape as well as by the strip's shade.
+    let (plate, ink) = if track.is_folder() {
+        (rgb(track.color), ink_on(rgb(track.color)))
+    } else if selected {
+        (t.name_field_sel, t.text_dark)
+    } else {
+        (t.name_field, t.text_dark)
+    };
+    ui.painter().rect(nr, CornerRadius::same(2), plate, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+    if selected && track.is_folder() {
+        ui.painter().rect_stroke(nr.shrink(SELECTED_RING_INSET), 1.0, Stroke::new(SELECTED_RING_W, ink), StrokeKind::Inside);
+    }
+    let font = bold(12.0);
+    let shown = crate::name_fit::fit_to(ui.painter(), &track.name, &font, nr.width() - 4.0);
+    ui.painter().with_clip_rect(nr).text(nr.center(), Align2::CENTER_CENTER, &shown, font, ink);
+    let mut nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
+    // The name plate is the strip's own node: its name is the track's, its description the folder it sits in and,
+    // on a folder's strip, whether it is open.
+    nresp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, crate::localized_format!("{} track name", track.name))
+    });
+    if shown != track.name {
+        nresp = nresp.on_hover_text(&track.name);
+    }
+    // Built only while assistive technology is listening, from the folders `content` already found.
+    let session = app.engine.session();
+    let _ = ui.ctx().accesskit_node_builder(nresp.id, |node| {
+        let description = strip_description(session, track, chain);
+        if !description.is_empty() {
+            node.set_description(description);
+        }
+    });
+    if nresp.has_focus() {
+        // Inside the plate, as the margin round it carries the folder frames' lines: the accent where it stands out
+        // 3:1 from the plate, else the plate's text colour, which reaches 4.5:1.
+        let ring = if contrast(t.accent, plate) >= 3.0 { t.accent } else { ink };
+        ui.painter().rect_stroke(nr, CornerRadius::same(2), Stroke::new(FOCUS_RING_W, ring), StrokeKind::Inside);
+    }
     if nresp.clicked() {
-        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), |_, t| !t.hidden && t.kind != TrackKind::Video);
+        crate::edit_window::click_track(app, id, ui.input(|i| i.modifiers), in_mix);
     }
     if nresp.double_clicked() {
         app.dialogs.open_rename_track(id, &track.name);
     }
     nresp.context_menu(|ui| crate::edit_window::track_context_menu(app, ui, id));
     if app.ui.mix_views.iter().any(|v| v == "color") {
-        ui.painter().rect_filled(Rect::from_min_size(pos2(r.min.x, r.max.y - 5.0), vec2(w, 5.0)), 0.0, rgb(track.color));
+        ui.painter().rect_filled(Rect::from_min_max(pos2(column.min.x, column.max.y - 5.0), column.max), 0.0, rgb(track.color));
     }
-    ui.painter().line_segment([pos2(r.max.x, r.min.y), pos2(r.max.x, r.max.y)], Stroke::new(1.0, t.border));
+    ui.painter().line_segment([pos2(column.max.x, column.min.y), column.max], Stroke::new(1.0, t.border));
 }
 
-/// An instrument track's INSTRUMENT row: click opens a hosted instrument's plugin window,
-/// right-click (or click, when none is set) picks another instrument. A built-in's parameters
-/// open from that menu. Dropping an audio file on it loads the sampler.
-pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
+/// Where the ring marking a selected folder's name plate sits, in from the plate's edge, and its width.
+const SELECTED_RING_INSET: f32 = 1.5;
+const SELECTED_RING_W: f32 = 1.25;
+/// The width of the ring round the inside of a focused name plate.
+const FOCUS_RING_W: f32 = 1.5;
+
+/// A strip's description for assistive technology: on a folder's strip, that it is a folder and whether it is open;
+/// on a strip inside the folders `chain` (outermost first), the nearest folder and the ones round it.
+fn strip_description(s: &Session, track: &Track, chain: &[TrackId]) -> String {
+    let mut parts = Vec::new();
+    if track.is_folder() {
+        parts.push(crate::localization::text(if track.folder_open { "Folder, open" } else { "Folder, closed" }).to_owned());
+    }
+    let names: Vec<&str> = chain.iter().rev().filter_map(|f| s.track(*f)).map(|f| f.name.as_str()).collect();
+    match names.split_first() {
+        Some((nearest, [])) => parts.push(crate::localized_format!("In folder {}", nearest)),
+        Some((nearest, outer)) => parts.push(crate::localized_format!("In folder {}, inside {}", nearest, outer.join(", "))),
+        None => {}
+    }
+    parts.join(". ")
+}
+
+/// The width of the folder button beside a folder strip's volume readout.
+const FOLDER_BUTTON_W: f32 = 15.0;
+
+/// A folder strip's button: opens and closes the folder, so its members' strips show or hide, through the command
+/// the Edit window's folder arrow and the Tracks list run, so all three agree. Its name says the folder's state.
+fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect, strip_bg: Color32) {
     let t = Tokens::current();
-    let (id, slot) = (track.id, soundz_mix::INSTRUMENT_SLOT);
-    let ins = track.instrument.as_ref();
-    let info = ins.and_then(|i| plugin_info(&i.plugin));
-    let resp = ui.interact(r, ui.id().with(("instrument", id.0)), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Instrument"));
-    match info {
-        Some(info) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, info.short_name, t.text, None),
-        None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
+    let open = track.folder_open;
+    let resp = ui.interact(br, ui.scope_id().with(("folder_toggle", track.id.0)), Sense::click());
+    let name = if open { crate::localized_format!("{} folder, open", track.name) } else { crate::localized_format!("{} folder, closed", track.name) };
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), open, &name));
+    crate::widgets::key(ui.painter(), br, &resp, crate::widgets::key_fill(&resp));
+    disclosure(ui.painter(), br.center(), open, t.text);
+    if resp.has_focus() {
+        // The accent where it stands out 3:1 from the strip (the dark theme), else the theme's text colour.
+        let ring = if contrast(t.accent, strip_bg) >= 3.0 { t.accent } else { t.text };
+        ui.painter().rect_stroke(br.expand(1.0), 2.0, Stroke::new(1.5, ring), StrokeKind::Outside);
     }
-    let hosted = ins.is_some_and(|i| soundz_mix::is_third_party(&i.plugin));
-    if resp.clicked() && hosted && !app.ui.plugin_windows.contains(&(id, slot)) {
-        app.ui.plugin_windows.push((id, slot));
-    }
-    let menu_resp = if hosted { resp.clone().on_hover_text("Click: open instrument · right-click: change") } else { resp.clone() };
-    let popup = if hosted { egui::Popup::context_menu(&menu_resp) } else { egui::Popup::menu(&menu_resp) };
-    let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    popup.show(|ui| instrument_menu(app, ui, id));
-    crate::sampler_window::drop_target(app, ui.ctx(), r, id);
-}
-
-/// What a plugin slot shows at its left: a dot for inserts, the send's letter, or an arrow for
-/// a send on a short track.
-#[derive(Clone, Copy)]
-enum Mark {
-    Dot,
-    Letter(char),
-    Arrow,
-}
-
-/// Slots narrower than this are a short track's squares: a mark, no name.
-const COMPACT_SLOT: f32 = 30.0;
-const NAME_SIZE: f32 = 9.5;
-
-fn draw_mark(p: &egui::Painter, r: Rect, mark: Mark, color: Color32) {
-    let at = r.min + vec2(4.75, 4.75);
-    match mark {
-        Mark::Dot => {
-            p.circle_filled(at, 2.0, color);
-        }
-        Mark::Letter(l) => {
-            p.text(pos2(r.min.x + 2.5, r.center().y), Align2::LEFT_CENTER, l, bold(NAME_SIZE), color);
-        }
-        Mark::Arrow => {
-            let at = at + vec2(0.0, 0.5);
-            p.rect_filled(Rect::from_min_max(at + vec2(-2.5, -1.5), at + vec2(0.0, 1.5)), 0.0, color);
-            p.add(egui::Shape::convex_polygon(vec![at + vec2(-0.5, -3.5), at + vec2(2.75, 0.0), at + vec2(-0.5, 3.5)], color, Stroke::NONE));
-        }
-    }
-}
-
-fn empty_slot(p: &egui::Painter, r: Rect, hovered: bool, mark: Mark) {
-    let t = Tokens::current();
-    p.rect_filled(r, 2.0, if hovered { shade(t.slot_empty, 0.06) } else { t.slot_empty });
-    let color = if matches!(mark, Mark::Letter(_)) { t.slot_mark.lerp_to_gamma(t.text, 0.55) } else { t.slot_mark };
-    draw_mark(p, r, mark, color);
-}
-
-/// A used slot, a button a point bigger than the empty cell: the mark, a groove, the name
-/// centred, and for sends a level box at the right. It doesn't brighten on hover, which would
-/// cost its name contrast.
-fn used_slot(p: &egui::Painter, r: Rect, faces: [Color32; 2], mark: Mark, name: &str, color: Color32, level: Option<f32>) {
-    let t = Tokens::current();
-    let outer = r.expand(1.0);
-    let top = raised_key(p, outer, faces, false);
-    draw_mark(p, r, mark, if matches!(mark, Mark::Dot) { t.slot_mark.lerp_to_gamma(color, 0.35) } else { color });
-    if r.width() < COMPACT_SLOT {
-        return;
-    }
-    let groove_x = r.min.x + 10.5;
-    groove(p, groove_x, r.y_range(), top);
-    let mut text = r.with_min_x(groove_x + 1.5);
-    if let Some(k) = level {
-        let well = level_icon(r);
-        p.rect_filled(well, 1.0, Color32::BLACK);
-        let inner = well.shrink(1.0);
-        p.rect_filled(inner, 0.0, Color32::from_rgb(36, 38, 8));
-        p.rect_filled(inner.with_min_y(inner.max.y - inner.height() * k.clamp(0.0, 1.0)), 0.0, Color32::from_rgb(51, 49, 11));
-        text.max.x = well.min.x - 1.0;
-    }
-    let g = p.layout_no_wrap(name.to_string(), bold(NAME_SIZE), color);
-    let x = if g.size().x <= text.width() { text.center().x - g.size().x / 2.0 } else { text.min.x + 1.0 };
-    p.with_clip_rect(text).galley(pos2(x, text.center().y - g.size().y / 2.0), g, color);
-}
-
-/// A used send's level icon: the small fader at the right of its slot.
-fn level_icon(r: Rect) -> Rect {
-    let outer = r.expand(1.0);
-    Rect::from_min_max(pos2(outer.max.x - 9.0, outer.min.y + 2.0), pos2(outer.max.x - 4.0, outer.max.y - 2.0))
-}
-
-pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
-    let t = Tokens::current();
-    let id = track.id;
-    let ins = track.mixer.inserts.get(slot).cloned().flatten();
-    let resp = ui.interact(r, ui.id().with(("ins", id.0, slot)), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Insert {}", (b'A' + slot as u8) as char)));
-    let info = ins.as_ref().and_then(|i| plugin_info(&i.plugin));
-    let name = ins.as_ref().map(|i| info.map_or(i.plugin.as_str(), |p| p.short_name)).unwrap_or_default();
-    match &ins {
-        None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
-        Some(i) => {
-            let faces = if i.bypass { t.slot_bypassed } else { t.slot_face };
-            let color = if info.is_some() { t.text } else { t.text_dim };
-            used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None);
-        }
-    }
-    if resp.clicked() && ins.is_some() {
-        if ui.input(|i| i.modifiers.command) {
-            let _ = app.run("mix.insert_bypass", json!({"track": id.0, "slot": slot}));
-        } else if !app.ui.plugin_windows.contains(&(id, slot)) {
-            app.ui.plugin_windows.push((id, slot));
-        }
-    }
-    let cmd = if ui.ctx().os().is_mac() { "⌘" } else { "Ctrl+" };
-    let tip = format!("{name}: click to open · {cmd}click to bypass · right-click to change");
-    let menu_resp = if ins.is_none() { resp.clone() } else { resp.clone().on_hover_text(tip) };
-    let popup = if ins.is_none() { egui::Popup::menu(&menu_resp) } else { egui::Popup::context_menu(&menu_resp) };
-    let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    popup.show(|ui| plugin_menu(app, ui, id, slot, ins.is_some()));
-}
-
-/// An insert's menu: a search field that takes typing at once, then (until something is typed)
-/// Bypass and removal and the plugins by category and format.
-pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, occupied: bool) {
-    let search = MenuSearch::show(ui, egui::Id::new(("plugin-search", id.0, slot)), "Search plugins…");
-    if search.typing() {
-        if let Some(plugin) = plugin_search(ui, &search, false) {
-            pick_insert(app, ui, id, slot, &plugin);
-        }
-        return;
-    }
-    if occupied {
-        if ui.button("Bypass").clicked() {
-            run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot}));
-        }
-        if ui.button("no insert").clicked() {
-            run_pick(app, ui, "mix.insert_remove", json!({"track": id.0, "slot": slot}));
-        }
-        ui.separator();
-    }
-    let mut cats: Vec<soundz_dsp::Category> = Vec::new();
-    for p in soundz_dsp::plugins() {
-        if !p.is_instrument && !cats.contains(&p.category) {
-            cats.push(p.category);
-        }
-    }
-    for c in cats {
-        ui.menu_button(format!("{c:?}"), |ui| {
-            for p in soundz_dsp::plugins().iter().filter(|p| p.category == c && !p.is_instrument) {
-                if ui.button(p.name).clicked() {
-                    pick_insert(app, ui, id, slot, p.id);
-                }
-            }
-        });
-    }
-    if let Some(plugin) = hosted_menus(ui, false) {
-        pick_insert(app, ui, id, slot, &plugin);
-    }
-}
-
-/// The instrument picker of an instrument track: a search field that takes typing at once, then
-/// (until something is typed) its instrument's editor and the built-in, CLAP, VST3 and Audio Units
-/// instruments.
-pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
-    let slot = soundz_mix::INSTRUMENT_SLOT;
-    let search = MenuSearch::show(ui, egui::Id::new(("instrument-search", id.0)), "Search instruments…");
-    if search.typing() {
-        if let Some(plugin) = plugin_search(ui, &search, true) {
-            run_pick(app, ui, "mix.instrument", json!({"track": id.0, "plugin": plugin}));
-        }
-        return;
-    }
-    let current = app.engine.session().track(id).and_then(|t| t.instrument.clone());
-    if let Some(info) = current.as_ref().and_then(|i| plugin_info(&i.plugin)) {
-        ui.label(egui::RichText::new(info.name).strong());
-        if current.as_ref().is_some_and(|i| !soundz_mix::is_third_party(&i.plugin)) && ui.button("Edit Parameters…").clicked() {
-            if !app.ui.plugin_windows.contains(&(id, slot)) {
-                app.ui.plugin_windows.push((id, slot));
-            }
-            ui.close();
-        }
-        if let Some(p) = &app.player
-            && p.has_editor(id, slot)
-        {
-            if p.editor_open(id, slot) {
-                if ui.button("Close Plugin Editor").clicked() {
-                    p.close_editor(id, slot);
-                    ui.close();
-                }
-            } else if ui.button("Open Plugin Editor").clicked() {
-                if let Err(e) = p.open_editor(id, slot) {
-                    app.ui.status = format!("{}: {e}", info.name);
-                }
-                ui.close();
-            }
-        }
-        ui.separator();
-    }
-    let mut picked = None;
-    ui.menu_button("Built-in", |ui| {
-        for p in soundz_dsp::plugins().iter().filter(|p| p.is_instrument) {
-            if ui.button(p.name).clicked() {
-                picked = Some(p.id.to_string());
-            }
-        }
-    });
-    if let Some(p) = hosted_menus(ui, true) {
-        picked = Some(p);
-    }
-    if let Some(plugin) = picked {
-        run_pick(app, ui, "mix.instrument", json!({"track": id.0, "plugin": plugin}));
-    }
-}
-
-/// Inserts the plugin picked in an insert's menu and, as DAWs do, opens it once the audio engine has
-/// it (`SoundApp::open_inserted`).
-fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &str) {
-    match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
-        Ok(_) => app.pending_open = Some((id, slot)),
-        Err(e) => app.ui.status = e,
-    }
-    ui.close();
-}
-
-/// Runs a menu's pick, shows its error in the status line and closes the menu.
-fn run_pick(app: &mut SoundApp, ui: &Ui, cmd: &str, params: serde_json::Value) {
-    if let Err(e) = app.run(cmd, params) {
-        app.ui.status = e;
-    }
-    ui.close();
-}
-
-/// The plugins whose name or vendor holds the search text: the built-in ones, then Audio Units
-/// (listing them creates no instances) and whichever of CLAP and VST3 have been scanned, with a
-/// button to scan each of the others. Returns the id picked.
-fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments: bool) -> Option<String> {
-    let mut built_in: Vec<&soundz_dsp::PluginInfo> =
-        soundz_dsp::plugins().iter().copied().filter(|p| p.is_instrument == instruments && search.matches(p.name)).collect();
-    built_in.sort_by_cached_key(|p| p.name.to_lowercase());
-    let (clap, vst3) = (soundz_clap_host::cached(), soundz_vst3_host::cached());
-    let mut hosted: Vec<(MenuPlugin, &str)> = Vec::new();
-    for d in clap.iter().flatten().filter(|d| d.is_instrument == instruments) {
-        hosted.push((MenuPlugin { id: d.id.clone(), name: d.name.clone(), vendor: d.vendor.clone() }, "CLAP"));
-    }
-    for d in vst3.iter().flatten().filter(|d| d.is_instrument == instruments) {
-        hosted.push((MenuPlugin { id: d.id.clone(), name: d.name.clone(), vendor: d.vendor.clone() }, "VST3"));
-    }
-    for d in soundz_au_host::scan().into_iter().filter(|d| d.is_instrument == instruments) {
-        hosted.push((MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }, "AU"));
-    }
-    hosted.retain(|(p, _)| search.matches(&p.name) || search.matches(&p.vendor));
-    hosted.sort_by_cached_key(|(p, format)| (p.name.to_lowercase(), *format));
-    let n = built_in.len() + hosted.len();
-    let picked = search.rows(ui, n, 320.0, |ui, i, highlighted| match built_in.get(i) {
-        Some(p) => menu_row(ui, highlighted, p.name),
-        None => {
-            let (p, format) = &hosted[i - built_in.len()];
-            let label = if p.vendor.is_empty() { format!("{} ({format})", p.name) } else { format!("{} — {} ({format})", p.name, p.vendor) };
-            menu_row(ui, highlighted, &label)
-        }
-    });
-    if n == 0 {
-        ui.weak("No matches");
-    }
-    if clap.is_none() || vst3.is_none() {
-        ui.separator();
-        ui.horizontal(|ui| {
-            if clap.is_none() && ui.small_button("Scan CLAP").clicked() {
-                soundz_clap_host::scan();
-            }
-            if vst3.is_none() && ui.small_button("Scan VST3").clicked() {
-                soundz_vst3_host::scan();
-            }
-        });
-    }
-    picked.map(|i| built_in.get(i).map_or_else(|| hosted[i - built_in.len()].0.id.clone(), |p| p.id.to_string()))
-}
-
-/// A picker menu's search field. It has the keyboard as soon as the menu opens and starts empty
-/// each time; Up/Down move the highlight through the matches and Enter picks it.
-struct MenuSearch {
-    id: egui::Id,
-    query: String,
-    highlight: usize,
-    keys: [bool; 3],
-}
-
-impl MenuSearch {
-    fn show(ui: &mut Ui, id: egui::Id, hint: &str) -> Self {
-        let pass = ui.ctx().cumulative_pass_nr();
-        // Kept only while the menu stays open: one not shown last pass has just opened.
-        let kept = ui.data(|d| d.get_temp::<(String, usize, u64)>(id)).filter(|s| s.2 + 1 >= pass);
-        let opened = kept.is_none();
-        let (mut text, mut highlight, _) = kept.unwrap_or_default();
-        let field = ui.add(egui::TextEdit::singleline(&mut text).id(id.with("field")).hint_text(hint).return_key(None));
-        if opened {
-            field.request_focus();
-        }
-        if field.changed() {
-            highlight = 0;
-        }
-        // egui's focus, as typing uses: `has_focus` also wants the window focused, which scripted input lacks.
-        let focused = ui.memory(|m| m.has_focus(field.id));
-        let keys = [egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::Enter].map(|k| focused && ui.input(|i| i.key_pressed(k)));
-        ui.data_mut(|d| d.insert_temp(id, (text.clone(), highlight, pass)));
-        Self { id, query: text.trim().to_lowercase(), highlight, keys }
-    }
-
-    fn typing(&self) -> bool {
-        !self.query.is_empty()
-    }
-
-    fn matches(&self, text: &str) -> bool {
-        text.to_lowercase().contains(&self.query)
-    }
-
-    /// `n` matches in a scrolling list, each drawn by `row` (told whether it is highlighted);
-    /// returns the one clicked, or the highlighted one on Enter.
-    fn rows(&self, ui: &mut Ui, n: usize, max_height: f32, mut row: impl FnMut(&mut Ui, usize, bool) -> bool) -> Option<usize> {
-        let [up, down, enter] = self.keys;
-        let typing = self.typing();
-        let highlight = match (up, down) {
-            (_, true) => self.highlight + 1,
-            (true, _) => self.highlight.saturating_sub(1),
-            _ => self.highlight,
-        }
-        .min(n.saturating_sub(1));
-        ui.data_mut(|d| d.get_temp_mut_or_default::<(String, usize, u64)>(self.id).1 = highlight);
-        let mut picked = (typing && enter && n > 0).then_some(highlight);
-        let row_h = ui.spacing().interact_size.y;
-        let step = row_h + ui.spacing().item_spacing.y;
-        egui::ScrollArea::vertical().id_salt(self.id.with("rows")).max_height(max_height).show_rows(ui, row_h, n, |ui, range| {
-            if typing && (up || down) {
-                let top = ui.max_rect().top() + (highlight as f32 - range.start as f32) * step;
-                ui.scroll_to_rect(Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(1.0, row_h)), None);
-            }
-            for i in range {
-                if row(ui, i, typing && i == highlight) {
-                    picked = Some(i);
-                }
-            }
-        });
-        picked
-    }
-}
-
-fn menu_row(ui: &mut Ui, selected: bool, text: &str) -> bool {
-    let text = if selected { egui::RichText::new(text).color(Color32::WHITE) } else { egui::RichText::new(text) };
-    ui.add(egui::Button::selectable(selected, text).min_size(vec2(0.0, ui.spacing().interact_size.y))).clicked()
-}
-
-/// A hosted plugin as the plugin menus list it.
-struct MenuPlugin {
-    id: String,
-    name: String,
-    vendor: String,
-}
-
-/// The CLAP, VST3 and (on macOS) Audio Units submenus, of effects or of instruments; returns the
-/// id picked. Each format is scanned the first time its submenu opens, then cached by its host.
-fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
-    let mut picked = None;
-    ui.menu_button("CLAP", |ui| {
-        let list = soundz_clap_host::scan().into_iter().filter(|d| d.is_instrument == instruments);
-        if let Some(p) = vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No CLAP plugins found") {
-            picked = Some(p);
-        }
-    });
-    ui.menu_button("VST3", |ui| {
-        let list = soundz_vst3_host::scan().into_iter().filter(|d| d.is_instrument == instruments);
-        if let Some(p) = vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No VST3 plugins found") {
-            picked = Some(p);
-        }
-    });
-    if cfg!(target_os = "macos") {
-        ui.menu_button("Audio Units", |ui| {
-            let list = soundz_au_host::scan().into_iter().filter(|d| d.is_instrument == instruments);
-            if let Some(p) = vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No Audio Units found")
-            {
-                picked = Some(p);
-            }
-        });
-    }
-    picked
-}
-
-/// One submenu per vendor (as Pro Tools lists plug-ins by manufacturer), each list scrolling
-/// within the screen so that every plugin stays reachable however many are installed.
-fn vendor_menus(ui: &mut Ui, mut list: Vec<MenuPlugin>, none: &str) -> Option<String> {
-    if list.is_empty() {
-        ui.label(none);
-        return None;
-    }
-    list.sort_by_cached_key(|p| (p.vendor.to_lowercase(), p.name.to_lowercase()));
-    let mut vendors: Vec<&str> = list.iter().map(|p| p.vendor.as_str()).collect();
-    vendors.dedup();
-    let max_h = (ui.ctx().content_rect().height() - 80.0).max(160.0);
-    let mut picked = None;
-    egui::ScrollArea::vertical().id_salt("vendors").max_height(max_h).show(ui, |ui| {
-        for v in vendors {
-            ui.menu_button(if v.is_empty() { "Unknown vendor" } else { v }, |ui| {
-                egui::ScrollArea::vertical().id_salt("plugins").max_height(max_h).show(ui, |ui| {
-                    for p in list.iter().filter(|p| p.vendor == v) {
-                        if ui.button(&p.name).clicked() {
-                            picked = Some(p.id.clone());
-                        }
-                    }
-                });
-            });
-        }
-    });
-    picked
-}
-
-/// A built-in plugin's description, else a hosted CLAP (`clap:<id>`), VST3 (`vst3:<class id>`) or
-/// Audio Unit (`au:<type>:<subtype>:<manufacturer>`) plugin's.
-pub fn plugin_info(id: &str) -> Option<&'static soundz_dsp::PluginInfo> {
-    soundz_dsp::plugin_info(id)
-        .or_else(|| soundz_clap_host::plugin_info(id))
-        .or_else(|| soundz_vst3_host::plugin_info(id))
-        .or_else(|| soundz_au_host::plugin_info(id))
-}
-
-pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
-    let t = Tokens::current();
-    let id = track.id;
-    let snd = track.mixer.sends.get(slot).cloned().flatten();
-    let compact = r.width() < COMPACT_SLOT;
-    // As in Pro Tools, only the fader icon opens a send's level; the rest of the slot picks its
-    // destination. A short track's square has no icon, so all of it is the level.
-    let level_r = if compact { r } else { level_icon(r).expand2(vec2(3.0, 0.0)).with_min_y(r.min.y).with_max_y(r.max.y) };
-    let route_r = Rect::from_min_max(r.min, pos2((level_r.min.x - 1.0).max(r.min.x), r.max.y));
-    let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.id().with(("snd-route", id.0, slot)), Sense::click());
-    route_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Send {}", (b'A' + slot as u8) as char)));
-    let mark = if compact { Mark::Arrow } else { Mark::Letter((b'a' + slot as u8) as char) };
-    match &snd {
-        Some(s) => {
-            let name = route_name(app, &s.target);
-            let level = soundz_model::fader_db_to_pos(s.level_db);
-            let color = if s.mute { t.mute } else { t.text };
-            used_slot(ui.painter(), r, t.slot_face, mark, &name, color, Some(level));
-            let which = (b'A' + slot as u8) as char;
-            let shown = app.ui.send_window == Some((id, slot));
-            let level_resp = ui.interact(level_r, ui.id().with(("send-value", id.0, slot)), Sense::click_and_drag());
-            level_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Send {which} level")));
-            if shown {
-                ui.painter().rect_stroke(level_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
-            }
-            if level_resp.clicked() {
-                if ui.input(|i| i.modifiers.alt) {
-                    let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": 0.0}));
-                } else {
-                    app.ui.send_window = (!shown).then_some((id, slot));
-                }
-            }
-            if level_resp.dragged() {
-                // Use this frame's pointer movement. `Response::drag_delta()` is cumulative, so
-                // applying it to the already-updated value made trackpad adjustment accelerate.
-                let (dy, fine) = ui.input(|i| (i.pointer.delta().y, i.modifiers.shift));
-                let db = dragged_send_db(s.level_db, dy, fine);
-                let _ =
-                    app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "db": db}), &format!("send:{}:{slot}", id.0));
-            }
-            let _ = level_resp.clone().on_hover_text(format!(
-                "Send {which} to {name}: {} dB\nClick for the send fader · drag vertically to adjust · Shift-drag for fine control · Alt-click for 0 dB · right-click for options",
-                db_text(s.level_db)
-            ));
-            level_resp.context_menu(|ui| send_options_menu(app, ui, id, slot, s));
-        }
-        None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
-    }
-    if let Some(send) = &snd {
-        egui::Popup::menu(&route_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_min_width(250.0);
-            ui.horizontal(|ui| {
-                ui.strong(format!("Send {}", (b'A' + slot as u8) as char));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(route_name(app, &send.target)).color(Tokens::current().counter_text));
-                });
-            });
-            ui.label(egui::RichText::new("DESTINATION").size(8.0).color(Tokens::current().text_dim));
-            send_route_menu(app, ui, id, slot, Some(&send.target));
-            ui.separator();
-            if ui.button("Remove send").clicked() {
-                let _ = app.run("mix.send_remove", json!({"track": id.0, "slot": slot}));
-                ui.close();
-            }
-        });
-    } else {
-        egui::Popup::menu(&route_resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_min_width(250.0);
-            ui.strong(format!("Send {} · Choose destination", (b'A' + slot as u8) as char));
-            send_route_menu(app, ui, id, slot, None);
-        });
-    }
-}
-
-/// The Send window, as in Pro Tools: one send's fader, level, pan, Mute and Pre-fader. Clicking a
-/// send's level opens it, moves it to that send, or closes it, and so does Escape.
-pub(crate) fn send_window(app: &mut SoundApp, ctx: &egui::Context) {
-    // egui closes menus and drops text focus on Escape before this runs, so whether this Escape
-    // was theirs comes from the last frame. A dialog or the search on top takes it too.
-    let busy_id = egui::Id::new("send_window_escape");
-    let busy = ctx.data(|d| d.get_temp(busy_id)).unwrap_or(false) || app.dialogs.open.is_some() || app.ui.show_search;
-    if !busy && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        app.ui.send_window = None;
-    }
-    send_window_contents(app, ctx);
-    let busy = egui::Popup::is_any_open(ctx) || ctx.text_edit_focused();
-    ctx.data_mut(|d| d.insert_temp(busy_id, busy));
-}
-
-fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
-    let Some((id, slot)) = app.ui.send_window else { return };
-    let Some((name, send)) = app.engine.session().track(id).and_then(|t| Some((t.name.clone(), t.mixer.sends.get(slot).cloned().flatten()?))) else {
-        app.ui.send_window = None;
-        return;
-    };
-    let t = Tokens::current();
-    let mut open = true;
-    egui::Window::new(format!("{name} · Send {}", (b'A' + slot as u8) as char))
-        .id(egui::Id::new("send_window"))
-        .open(&mut open)
-        .auto_sized()
-        .collapsible(false)
-        .default_pos(ctx.pointer_latest_pos().map_or(pos2(200.0, 200.0), |p| p + vec2(24.0, -160.0)))
-        .show(ctx, |ui| {
-            ui.set_width(150.0);
-            ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new(route_name(app, &send.target)).color(t.counter_text));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.add_space(((ui.available_width() - 62.0) / 2.0).max(0.0));
-                    if text_toggle(ui, vec2(36.0, 18.0), "PRE", send.pre_fader, t.accent, "Pre-fader").clicked() {
-                        let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "pre_fader": !send.pre_fader}));
-                    }
-                    if text_toggle(ui, vec2(22.0, 18.0), "M", send.mute, t.mute, "Mute send").clicked() {
-                        let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "mute": !send.mute}));
-                    }
-                });
-                let mut pan = send.pan;
-                pan_knob(ui, 32.0, &mut pan, "Send pan (drag; double-click centres)");
-                if (pan - send.pan).abs() > f32::EPSILON {
-                    let _ = app.engine.execute_merged(
-                        "mix.send_level",
-                        &json!({"track": id.0, "slot": slot, "pan": pan}),
-                        &format!("send-pan:{}:{slot}", id.0),
-                    );
-                }
-                ui.label(egui::RichText::new(pan_text(send.pan)).color(t.counter_text).small());
-                let (fr, fresp) = ui.allocate_exact_size(vec2(56.0, 220.0), Sense::hover());
-                fresp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, true, "Send level"));
-                if let Some(db) = fader(ui, fr, send.level_db, ui.id().with("send_fader")) {
-                    let _ = app.engine.execute_merged(
-                        "mix.send_level",
-                        &json!({"track": id.0, "slot": slot, "db": db}),
-                        &format!("send:{}:{slot}", id.0),
-                    );
-                }
-                let (rr, _) = ui.allocate_exact_size(vec2(64.0, 15.0), Sense::hover());
-                ui.painter().rect_filled(rr, 1.0, t.counter_bg);
-                let shown = db_text(send.level_db);
-                let (_, typed) = editable_readout(ui, rr, ui.id().with("send_level_value"), &shown, &format!("{:.1}", send.level_db), parse_db, 0.0);
-                if let Some(db) = typed {
-                    let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": db}));
-                }
-            });
-        });
-    if !open {
-        app.ui.send_window = None;
-    }
-}
-
-/// Secondary controls live behind the amount readout, separate from the bus selector like Logic.
-fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, send: &soundz_model::SendSlot) {
-    ui.set_min_width(230.0);
-    ui.strong(format!("Send {} · {}", (b'A' + slot as u8) as char, route_name(app, &send.target)));
-    let mut db = send.level_db.max(-60.0);
-    if ui.add(egui::Slider::new(&mut db, -60.0..=12.0).text("Level").suffix(" dB")).changed() {
-        let _ = app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "db": db}), &format!("send:{}:{slot}", id.0));
-    }
-    send_level_scale(ui, send.level_db);
-    ui.horizontal(|ui| {
-        for (label, delta) in [("−3", -3.0), ("−1", -1.0), ("+1", 1.0), ("+3", 3.0)] {
-            if ui.small_button(label).clicked() {
-                let db = (send.level_db.max(-60.0) + delta).clamp(-60.0, 12.0);
-                let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": db}));
-            }
-        }
-        if ui.small_button("0 dB").clicked() {
-            let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": 0.0}));
-        }
-        if ui.small_button("−∞").clicked() {
-            let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": -144.0}));
-        }
-    });
-    let mut pan = send.pan;
-    if ui.add(egui::Slider::new(&mut pan, -1.0..=1.0).text("Pan")).changed() {
-        let _ = app.engine.execute_merged("mix.send_level", &json!({"track": id.0, "slot": slot, "pan": pan}), &format!("send-pan:{}:{slot}", id.0));
-    }
-    ui.horizontal(|ui| {
-        let mut mute = send.mute;
-        if crate::widgets::checkbox(ui, &mut mute, "Mute").changed() {
-            let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "mute": mute}));
-        }
-        let mut pre = send.pre_fader;
-        if crate::widgets::checkbox(ui, &mut pre, "Pre-fader").changed() {
-            let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "pre_fader": pre}));
-        }
-    });
-    if let Route::Bus(bus) = send.target
-        && let Some(aux) =
-            app.engine.session().tracks.iter().find(|t| t.kind == TrackKind::Aux && t.mixer.input == Route::Bus(bus)).map(|t| (t.id, t.name.clone()))
-        && ui.button("Rename bus…").clicked()
-    {
-        app.dialogs.open_rename_track(aux.0, &aux.1);
-        ui.close();
-    }
-}
-
-/// A send level after a vertical drag of `dy` points: along the fader's taper, like the level bar,
-/// so it runs smoothly down to −∞ and back. About 0.15 dB a point near 0 dB (0.02 when fine).
-fn dragged_send_db(db: f32, dy: f32, fine: bool) -> f32 {
-    let per_point = if fine { 0.0004 } else { 0.003 };
-    soundz_model::fader_pos_to_db(soundz_model::fader_db_to_pos(db) - dy * per_point)
-}
-
-/// Paint a value until clicked, then replace it with a focused text field. Enter or clicking away
-/// commits a valid value; Escape cancels, and so does the field losing focus while hidden.
-/// Alt-click returns `reset`. The interaction response remains available for dragging.
-fn editable_readout(
-    ui: &mut Ui,
-    r: Rect,
-    id: egui::Id,
-    display: &str,
-    edit_initial: &str,
-    parse: fn(&str) -> Option<f32>,
-    reset: f32,
-) -> (Option<egui::Response>, Option<f32>) {
-    let t = Tokens::current();
-    let active_id = id.with("active");
-    let text_id = id.with("text");
-    let mut active: bool = ui.data(|d| d.get_temp(active_id)).unwrap_or(false);
-    let mut started = false;
-    let mut response = None;
-    let mut value = None;
-    if !active {
-        let resp = ui.interact(r, id, Sense::click_and_drag());
-        let alt = ui.input(|i| i.modifiers.alt);
-        if resp.clicked() && alt {
-            value = Some(reset);
-        }
-        if resp.clicked() && !alt && !resp.double_clicked() {
-            active = true;
-            started = true;
-            ui.data_mut(|d| d.insert_temp(text_id, edit_initial.to_string()));
-        } else {
-            ui.painter().with_clip_rect(r).text(r.center(), Align2::CENTER_CENTER, display, regular(9.0), t.counter_text);
-        }
-        response = Some(resp);
-    }
-    if active {
-        let mut text: String = ui.data(|d| d.get_temp(text_id)).unwrap_or_else(|| edit_initial.to_string());
-        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(r));
-        child.visuals_mut().override_text_color = Some(t.counter_text);
-        let edit = egui::TextEdit::singleline(&mut text)
-            .id(id.with("editor"))
-            .frame(egui::Frame::NONE)
-            .horizontal_align(egui::Align::Center)
-            .font(regular(9.0))
-            .desired_width(r.width());
-        let edit_resp = child.add_sized(r.size(), edit);
-        if started {
-            edit_resp.request_focus();
-        }
-        let (enter, escape) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
-        if escape {
-            active = false;
-        } else if (enter && edit_resp.has_focus()) || edit_resp.lost_focus() {
-            if let Some(parsed) = parse(&text) {
-                value = Some(parsed);
-                active = false;
-            } else if edit_resp.lost_focus() {
-                active = false;
-            }
-        } else if !started && !edit_resp.has_focus() {
-            active = false;
-        }
-        ui.data_mut(|d| d.insert_temp(text_id, text));
-    }
-    ui.data_mut(|d| d.insert_temp(active_id, active));
-    (response, value)
-}
-
-fn parse_db(text: &str) -> Option<f32> {
-    let cleaned = text.trim().to_ascii_lowercase().replace("db", "").replace(',', ".");
-    if matches!(cleaned.trim(), "-inf" | "-infinity" | "off") {
-        return Some(-144.0);
-    }
-    cleaned.trim().parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(-144.0, 12.0))
-}
-
-fn parse_pan(text: &str) -> Option<f32> {
-    let cleaned = text.trim().to_ascii_lowercase().replace(',', ".");
-    let (sign, number) = if let Some(v) = cleaned.strip_prefix('<').or_else(|| cleaned.strip_prefix('l')) {
-        (-1.0, v)
-    } else if let Some(v) = cleaned.strip_suffix('>').or_else(|| cleaned.strip_prefix('r')) {
-        (1.0, v)
-    } else {
-        (1.0, cleaned.as_str())
-    };
-    let raw = number.trim().parse::<f32>().ok()? * sign;
-    let value = if number.contains('.') && raw.abs() <= 1.0 { raw } else { raw / 100.0 };
-    value.is_finite().then_some(value.clamp(-1.0, 1.0))
-}
-
-/// A compact calibrated scale for a send. The marks use the same taper as the strip's level bar.
-fn send_level_scale(ui: &mut Ui, db: f32) {
-    let t = Tokens::current();
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 25.0), Sense::hover());
-    let line_y = r.min.y + 4.0;
-    ui.painter().line_segment([pos2(r.min.x, line_y), pos2(r.max.x, line_y)], Stroke::new(1.0, t.border));
-    for (i, mark) in [-60.0f32, -24.0, -10.0, 0.0, 6.0, 12.0].into_iter().enumerate() {
-        let x = r.min.x + r.width() * soundz_model::fader_db_to_pos(mark);
-        ui.painter().line_segment([pos2(x, line_y - 3.0), pos2(x, line_y + 3.0)], Stroke::new(1.0, t.text_dim));
-        let align = if i == 0 {
-            Align2::LEFT_TOP
-        } else if i == 5 {
-            Align2::RIGHT_TOP
-        } else {
-            Align2::CENTER_TOP
-        };
-        let label = if mark > 0.0 { format!("+{mark:.0}") } else { format!("{mark:.0}") };
-        ui.painter().text(pos2(x, line_y + 5.0), align, label, regular(8.0), t.text_dim);
-    }
-    let x = r.min.x + r.width() * soundz_model::fader_db_to_pos(db);
-    ui.painter().line_segment([pos2(x, r.min.y), pos2(x, line_y + 3.0)], Stroke::new(2.0, t.counter_text));
-}
-
-fn send_route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, current: Option<&Route>) {
-    let busses = app.engine.session().busses.clone();
-    let search = MenuSearch::show(ui, egui::Id::new(("send-bus-search", id.0, slot)), "Search buses…");
-    let visible: Vec<_> = busses.iter().filter(|bus| search.matches(&bus.name)).collect();
-    let picked = search.rows(ui, visible.len(), 260.0, |ui, i, highlighted| {
-        let current = matches!(current, Some(Route::Bus(bus_id)) if *bus_id == visible[i].id);
-        menu_row(ui, highlighted || (current && !search.typing()), &visible[i].name)
-    });
-    if let Some(i) = picked {
-        let _ = app.run("mix.send", json!({"track": id.0, "slot": slot, "bus": visible[i].name}));
-        ui.close();
-    }
-    ui.separator();
-    if ui.button("new bus...").clicked() {
-        let mut n = busses.len() + 1;
-        while busses.iter().any(|bus| bus.name == format!("Bus {n}")) || app.engine.session().track_by_name(&format!("Bus {n}")).is_some() {
-            n += 1;
-        }
-        let _ = app.run("mix.send", json!({"track": id.0, "slot": slot, "bus": format!("Bus {n}")}));
-        ui.close();
-    }
-}
-
-fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
-    let key = if input { "input" } else { "output" };
-    let cmd = if input { "track.input" } else { "track.output" };
-    if ui.button(if input { "no input" } else { "no output" }).clicked() {
-        let _ = app.run(cmd, json!({"track": id.0, key: "none"}));
-        ui.close();
-    }
-    let main_name = app.engine.session().outputs.first().map_or_else(|| "Out 1-2".to_string(), |o| o.name.clone());
-    if !input && ui.button(main_name).clicked() {
-        let _ = app.run(cmd, json!({"track": id.0, key: "main"}));
-        ui.close();
-    }
-    if input {
-        for i in 1..=8 {
-            if ui.button(format!("In {i}")).clicked() {
-                let _ = app.run(cmd, json!({"track": id.0, key: format!("In {i}")}));
-                ui.close();
-            }
-        }
-    }
-    ui.separator();
-    let busses: Vec<String> = app.engine.session().busses.iter().map(|b| b.name.clone()).collect();
-    ui.strong("Bus");
-    let search = MenuSearch::show(ui, egui::Id::new(("route-bus-search", id.0, input)), "Search buses…");
-    let visible: Vec<&String> = busses.iter().filter(|b| search.matches(b)).collect();
-    if let Some(i) = search.rows(ui, visible.len(), 420.0, |ui, i, highlighted| menu_row(ui, highlighted, visible[i])) {
-        let _ = app.run(cmd, json!({"track": id.0, key: visible[i]}));
-        ui.close();
-    }
-    if ui.button("new bus...").clicked() {
-        let mut n = busses.len() + 1;
-        while busses.contains(&format!("Bus {n}")) || app.engine.session().track_by_name(&format!("Bus {n}")).is_some() {
-            n += 1;
-        }
-        let _ = app.run(cmd, json!({"track": id.0, key: format!("Bus {n}")}));
-        ui.close();
+    let tip = crate::localization::text(if open { "Close folder" } else { "Open folder" });
+    if resp.on_hover_text(tip).clicked() {
+        let _ = app.run("track.folder_toggle", json!({"track": track.id.0}));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{dragged_send_db, editable_readout, parse_db, parse_pan};
+    use super::{Readout, dragged_send_db, editable_readout, parse_db, parse_pan};
     use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
+    use soundz_model::TrackKind;
+
+    /// A folder's comments and name sit on its colour: whatever the colour, the text reaches 4.5:1.
+    #[test]
+    fn text_on_any_folder_colour_reaches_four_and_a_half_to_one() {
+        for r in (0..=255u8).step_by(15) {
+            for g in (0..=255u8).step_by(15) {
+                for b in (0..=255u8).step_by(15) {
+                    let fill = egui::Color32::from_rgb(r, g, b);
+                    let ratio = super::contrast(fill, super::ink_on(fill));
+                    assert!(ratio >= 4.5, "text on {fill:?} has contrast {ratio:.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn master_strip_has_no_input_selector() {
+        assert!(!super::has_input_selector(TrackKind::Master));
+        assert!(super::has_input_selector(TrackKind::Audio));
+        assert!(super::has_input_selector(TrackKind::Aux));
+    }
 
     #[test]
     fn typed_db_accepts_console_notation_and_clamps() {
@@ -1328,6 +1218,8 @@ mod tests {
         assert_eq!(dragged_send_db(12.0, -50.0, false), 12.0);
     }
 
+    /// Alt-click resets a readout; a click opens its text field, and hiding the widget drops focus so the formatted
+    /// display returns.
     #[test]
     fn readouts_reset_on_alt_click_and_drop_a_field_that_lost_focus() {
         let ctx = egui::Context::default();
@@ -1342,7 +1234,12 @@ mod tests {
             let mut out = (false, None);
             let mut full = ctx.run_ui(egui::RawInput { events, time: Some(time), ..Default::default() }, |ui| {
                 if shown {
-                    let (resp, value) = editable_readout(ui, r, egui::Id::new("readout"), "-3.0", "-3.0", parse_db, 0.0);
+                    let (resp, value) = editable_readout(
+                        ui,
+                        r,
+                        egui::Id::unique("readout"),
+                        Readout { name: "Readout", display: "-3.0", edit_initial: "-3.0", parse: parse_db, reset: 0.0 },
+                    );
                     out = (resp.is_some(), value);
                 }
             });
