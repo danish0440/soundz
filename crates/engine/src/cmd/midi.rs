@@ -1,10 +1,10 @@
 //! MIDI note editing (MIDI Editor, pencil on MIDI tracks).
+use super::{CommandSpec, always, bad, clip_id, has_tracks, i64_or, range_param, str_param, tracks_required};
 
-use super::*;
-use crate::cmd;
-use serde_json::json;
+use crate::{Engine, Result, cmd};
+use serde_json::{Value, json};
 use soundz_midi::{Note, Sequence};
-use soundz_model::{Clip, ClipContent, ClipId};
+use soundz_model::{Clip, ClipContent, ClipId, Session};
 use soundz_time::TICKS_PER_QUARTER;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -23,7 +23,132 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("midi.note_edit", "Edit Note", [], None, "{clip, index, pitch?, start_ticks?, length_ticks?, velocity?}", always, note_edit),
         cmd!("midi.note_delete", "Delete Notes", [], None, "{clip, indices: [n]}", always, note_delete),
         cmd!("midi.notes_move", "Move Notes", [], None, "{clip, indices: [n], ticks?: 0, semitones?: 0}", always, notes_move),
+        cmd!(noundo "midi.editor_tool", "MIDI Editor Tool", [], None, "{tool?: select|draw|erase} (without tool: the current one)", always, editor_tool),
+        cmd!(noundo "midi.editor_view", "MIDI Editor View", [], None, "{view?: piano_roll|step_grid|fretboard} (without view: the current one)", always, editor_view),
     ]
+}
+
+/// How the MIDI Editor shows the clip it edits. Only the piano roll exists so far; the Step
+/// Sequencer (#2394, whose `midi.step_grid` and `midi.step_set` commands it will host) and the
+/// fretboard are named so the editor's view switch can show them as not available yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiEditorView {
+    PianoRoll,
+    StepGrid,
+    Fretboard,
+}
+
+impl MidiEditorView {
+    pub const ALL: [MidiEditorView; 3] = [MidiEditorView::PianoRoll, MidiEditorView::StepGrid, MidiEditorView::Fretboard];
+
+    /// The id `midi.editor_view` takes and returns.
+    pub fn id(self) -> &'static str {
+        match self {
+            MidiEditorView::PianoRoll => "piano_roll",
+            MidiEditorView::StepGrid => "step_grid",
+            MidiEditorView::Fretboard => "fretboard",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.id() == id)
+    }
+
+    /// Whether the editor can show this view yet.
+    pub fn available(self) -> bool {
+        self == MidiEditorView::PianoRoll
+    }
+
+    /// The view the MIDI Editor shows in `s`. A saved value naming a view that is not available
+    /// (from a newer version, say) shows the piano roll.
+    pub fn current(s: &Session) -> Self {
+        let code = s.edit.value(VIEW_KEY, 0.0);
+        Self::ALL.into_iter().find(|v| f64::from(*v as u8) == code && v.available()).unwrap_or(MidiEditorView::PianoRoll)
+    }
+}
+
+/// The key in the session's view settings that keeps the MIDI Editor's view.
+const VIEW_KEY: &str = "midi.editor_view";
+
+/// The MIDI Editor's own tool, separate from the Edit window's. While the Edit window's Pencil is
+/// on, a click in empty space adds a note with Select as with Draw, as it did before the editor had
+/// tools; Erase still only erases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiEditorTool {
+    /// Select, move and trim notes.
+    Select,
+    /// Add a note with a click in empty space.
+    Draw,
+    /// Delete the notes clicked or dragged across.
+    Erase,
+}
+
+impl MidiEditorTool {
+    pub const ALL: [MidiEditorTool; 3] = [MidiEditorTool::Select, MidiEditorTool::Draw, MidiEditorTool::Erase];
+
+    /// The id `midi.editor_tool` takes and returns.
+    pub fn id(self) -> &'static str {
+        match self {
+            MidiEditorTool::Select => "select",
+            MidiEditorTool::Draw => "draw",
+            MidiEditorTool::Erase => "erase",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.id() == id)
+    }
+
+    /// The tool the MIDI Editor uses in `s`; Select when none was chosen or the saved one is unknown.
+    pub fn current(s: &Session) -> Self {
+        let code = s.edit.value(TOOL_KEY, 0.0);
+        Self::ALL.into_iter().find(|t| f64::from(*t as u8) == code).unwrap_or(MidiEditorTool::Select)
+    }
+}
+
+/// The key in the session's view settings that keeps the MIDI Editor's tool.
+const TOOL_KEY: &str = "midi.editor_tool";
+
+/// The MIDI Editor's settings that Undo and Redo leave as they are, like the Edit mode: they are
+/// how the editor is used, not part of the edit being undone.
+pub(crate) const KEPT_BY_UNDO: [&str; 2] = [VIEW_KEY, TOOL_KEY];
+
+/// Set (or, without `tool`, report) the MIDI Editor's tool.
+fn editor_tool(e: &mut Engine, p: &Value) -> Result<Value> {
+    if p.get("tool").is_none_or(Value::is_null) {
+        return Ok(json!({"tool": MidiEditorTool::current(e.session()).id()}));
+    }
+    let Some(id) = str_param(p, "tool") else {
+        return Err(bad("midi.editor_tool", "tool must be a string: select, draw or erase"));
+    };
+    let tool = MidiEditorTool::from_id(id).ok_or_else(|| bad("midi.editor_tool", "unknown tool; use select, draw or erase"))?;
+    if MidiEditorTool::current(e.session()) != tool {
+        e.session_mut().edit.values.insert(TOOL_KEY.to_string(), f64::from(tool as u8));
+    }
+    Ok(json!({"tool": tool.id()}))
+}
+
+/// Set (or, without `view`, report) the MIDI Editor's view. A view that is not available yet is
+/// refused and the current one kept, so no caller lands on an empty editor.
+fn editor_view(e: &mut Engine, p: &Value) -> Result<Value> {
+    if p.get("view").is_none() {
+        return Ok(json!({"view": MidiEditorView::current(e.session()).id()}));
+    }
+    let Some(id) = str_param(p, "view") else {
+        return Err(bad("midi.editor_view", "view must be a string: piano_roll, step_grid or fretboard"));
+    };
+    let view = MidiEditorView::from_id(id).ok_or_else(|| bad("midi.editor_view", "unknown view; use piano_roll, step_grid or fretboard"))?;
+    if !view.available() {
+        let name = match view {
+            MidiEditorView::StepGrid => "Step Sequencer",
+            _ => "fretboard",
+        };
+        return Err(bad("midi.editor_view", format!("the {name} view is not available yet")));
+    }
+    if MidiEditorView::current(e.session()) != view {
+        e.session_mut().edit.values.insert(VIEW_KEY.to_string(), f64::from(view as u8));
+    }
+    Ok(json!({"view": view.id()}))
 }
 
 fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'a mut Sequence> {
@@ -124,20 +249,80 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
     let dt = i64_or(p, "ticks", 0);
     let ds = i64_or(p, "semitones", 0);
     let seq = seq_mut(e, id, "midi.notes_move")?;
+    // Clamp the shared delta so the earliest selected note stops at tick 0 and the selection keeps its spacing.
+    let earliest = seq.notes.iter().enumerate().filter(|(i, _)| idx.contains(i)).map(|(_, n)| n.start).min();
+    let dt = match earliest {
+        Some(m) => dt.max(0i64.saturating_sub(m).min(0)),
+        None => dt,
+    };
     for (i, n) in seq.notes.iter_mut().enumerate() {
         if idx.contains(&i) {
             n.start = n.start.saturating_add(dt).max(0);
             n.pitch = i64::from(n.pitch).saturating_add(ds).clamp(0, 127) as u8;
         }
     }
+    let moved: Vec<Note> = seq.notes.iter().enumerate().filter(|(i, _)| idx.contains(i)).map(|(_, n)| *n).collect();
     seq.sort();
-    Ok(json!({"moved": idx.len()}))
+    // Where the moved notes ended up after sorting, so the editor can keep them selected.
+    let mut taken = vec![false; seq.notes.len()];
+    let mut indices = Vec::with_capacity(moved.len());
+    for m in &moved {
+        if let Some(j) = seq.notes.iter().enumerate().position(|(j, n)| !taken[j] && n == m) {
+            taken[j] = true;
+            indices.push(j);
+        }
+    }
+    indices.sort_unstable();
+    Ok(json!({"moved": idx.len(), "indices": indices}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use soundz_model::{ChannelFormat, TrackKind};
+
+    #[test]
+    fn editor_tool_switches_and_refuses_unknown_tools() {
+        let mut e = Engine::default();
+        assert_eq!(e.execute("midi.editor_tool", &json!({})).unwrap()["tool"], "select");
+        for tool in ["draw", "erase", "select"] {
+            e.execute("midi.editor_tool", &json!({"tool": tool})).unwrap();
+            assert_eq!(e.execute("midi.editor_tool", &json!({})).unwrap()["tool"], tool);
+        }
+        e.execute("midi.editor_tool", &json!({"tool": "erase"})).unwrap();
+        assert!(e.execute("midi.editor_tool", &json!({"tool": "split"})).is_err());
+        assert!(e.execute("midi.editor_tool", &json!({"tool": 2})).is_err(), "a tool that is not a string is refused, not read as a query");
+        assert_eq!(e.execute("midi.editor_tool", &json!({})).unwrap()["tool"], "erase", "a refused tool keeps the current one");
+    }
+
+    #[test]
+    fn undo_and_redo_keep_the_editor_tool() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "midi", "name": "Keys"})).unwrap();
+        let t = e.session().tracks[0].id;
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 96_000})).unwrap()["clip"].clone();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 480})).unwrap();
+        e.execute("midi.editor_tool", &json!({"tool": "erase"})).unwrap();
+        e.execute("midi.note_delete", &json!({"clip": clip, "indices": [0]})).unwrap();
+        e.execute("midi.editor_tool", &json!({"tool": "select"})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(e.execute("midi.editor_tool", &json!({})).unwrap()["tool"], "select", "Undo must not bring Erase back");
+        e.execute("midi.editor_tool", &json!({"tool": "draw"})).unwrap();
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(e.execute("midi.editor_tool", &json!({})).unwrap()["tool"], "draw", "nor Redo change the tool");
+    }
+
+    #[test]
+    fn editor_view_keeps_the_piano_roll_and_refuses_views_not_built_yet() {
+        let mut e = Engine::default();
+        assert_eq!(e.execute("midi.editor_view", &json!({"view": "piano_roll"})).unwrap()["view"], "piano_roll");
+        for view in [json!("step_grid"), json!("fretboard"), json!("score"), json!(1), Value::Null] {
+            let before = e.session().edit.values.clone();
+            assert!(e.execute("midi.editor_view", &json!({"view": view})).is_err(), "{view} should be refused");
+            assert_eq!(e.session().edit.values, before, "a refused {view} changed the settings");
+            assert_eq!(e.execute("midi.editor_view", &json!({})).unwrap()["view"], "piano_roll");
+        }
+    }
 
     #[test]
     fn create_clip_add_edit_move_delete() {
@@ -158,6 +343,36 @@ mod tests {
     }
 
     #[test]
+    fn notes_move_left_past_zero_keeps_spacing() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let r = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap();
+        let clip = r["clip"].as_u64().unwrap();
+        for s in [100, 200, 300] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": s})).unwrap();
+        }
+        e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0, 1], "ticks": -150})).unwrap();
+        let n = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
+        let starts: Vec<i64> = n["notes"].as_array().unwrap().iter().map(|x| x["start"].as_i64().unwrap()).collect();
+        assert_eq!(starts, [0, 100, 300]);
+    }
+
+    #[test]
+    fn notes_move_without_left_overflow_does_not_shift_selection() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        for s in [0, 100] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": s})).unwrap();
+        }
+        seq_mut(&mut e, ClipId(clip), "test").unwrap().notes[0].start = -50;
+        e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0, 1], "ticks": 0})).unwrap();
+        let n = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
+        let starts: Vec<i64> = n["notes"].as_array().unwrap().iter().map(|x| x["start"].as_i64().unwrap()).collect();
+        assert_eq!(starts, [0, 100]);
+    }
+
+    #[test]
     fn notes_move_huge_params_do_not_overflow() {
         let mut e = Engine::default();
         let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
@@ -170,6 +385,20 @@ mod tests {
         e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0], "semitones": i64::MAX})).unwrap();
         let n = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
         assert_eq!(n["notes"][0]["pitch"], 127);
+    }
+
+    #[test]
+    fn notes_move_reports_where_the_moved_notes_went() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        for start in [0, 480, 960] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start})).unwrap();
+        }
+        let r = e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0], "ticks": 720})).unwrap();
+        assert_eq!(r["indices"], json!([1]));
+        let notes = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
+        assert_eq!(notes["notes"][1]["start"], 720);
     }
 
     #[test]
