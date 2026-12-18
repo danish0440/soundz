@@ -1,0 +1,851 @@
+use super::*;
+use craft_audio::AudioBuffer;
+use soundz_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+use soundz_time::Range;
+use std::sync::Arc;
+
+fn rms_db(before: &[f32], after: &[f32]) -> f32 {
+    let energy = |xs: &[f32]| xs.iter().map(|x| x * x).sum::<f32>() / xs.len().max(1) as f32;
+    10.0 * (energy(after).max(1e-20) / energy(before).max(1e-20)).log10()
+}
+
+fn tone_session(points: &[(i64, f32)]) -> (Engine, TrackId) {
+    let mut s = Session::default();
+    let n = 8192;
+    let tone: Vec<f32> = (0..n).map(|i| (i as f32 * 0.07).sin() * 0.25).collect();
+    s.pool.insert(SourceId(910), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![tone] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Tone"));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(910), 0, 0, n));
+    s.track_mut(t).unwrap().mixer.volume_db = -3.0;
+    for &(at, value) in points {
+        s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume).set_point(at, value);
+    }
+    s.edit.selected_tracks = vec![t];
+    s.edit.selection = Range::new(2048, 6144);
+    (Engine::new(s), t)
+}
+
+fn rendered(s: &Session) -> Vec<f32> {
+    soundz_mix::render_range(s, Range::new(0, 8192), 1024).into_iter().next().unwrap_or_default()
+}
+
+fn convert(e: &mut Engine, t: TrackId, start: i64, end: i64) {
+    e.session_mut().edit.selection = Range::new(start, end);
+    e.execute("automation.volume_to_clip_gain", &json!({"track": t.0, "start": start, "end": end})).unwrap();
+}
+
+#[test]
+fn partial_volume_to_clip_gain_keeps_each_region() {
+    let points = [(0, -6.0), (2048, -6.0), (4096, -6.0), (6144, -6.0), (8192, -6.0)];
+    let (mut e, t) = tone_session(&points);
+    let before = rendered(e.session());
+    convert(&mut e, t, 2048, 6144);
+    let after = rendered(e.session());
+    for (start, end) in [(0, 2048), (2048, 6144), (6144, 8192)] {
+        let delta = rms_db(&before[start..end], &after[start..end]);
+        assert!(delta.abs() < 0.02, "constant {start}..{end} changed by {delta} dB");
+    }
+    let tr = e.session().track(t).unwrap();
+    assert!((tr.mixer.volume_db + 3.0).abs() < 1e-5);
+    let lane = tr.lane(&AutoParam::Volume).unwrap();
+    assert!((lane.value_at(100, 0.0) + 6.0).abs() < 1e-3);
+    assert!((lane.value_at(3000, 0.0) + 3.0).abs() < 1e-3);
+    assert!((lane.value_at(7000, 0.0) + 6.0).abs() < 1e-3);
+
+    let (mut e, t) = tone_session(&[]);
+    let before = rendered(e.session());
+    convert(&mut e, t, 2048, 6144);
+    let after = rendered(e.session());
+    let diff = before.iter().zip(&after).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(diff < 1e-5, "no lane changed a sample by {diff}");
+
+    let (mut e, t) = tone_session(&points);
+    let before = rendered(e.session());
+    convert(&mut e, t, 0, 8193);
+    let after = rendered(e.session());
+    let diff = before.iter().zip(&after).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(diff < 1e-4, "full selection changed a sample by {diff}");
+    assert!(e.session().track(t).unwrap().lane(&AutoParam::Volume).is_none_or(|l| l.points.is_empty()));
+
+    for points in
+        [[(0, -12.0), (2048, -9.0), (4096, -6.0), (6144, -3.0), (8192, 0.0)], [(0, -12.0), (2048, -6.0), (4096, -12.0), (6144, -6.0), (8192, -12.0)]]
+    {
+        let (mut e, t) = tone_session(&points);
+        let before = rendered(e.session());
+        convert(&mut e, t, 2048, 6144);
+        let after = rendered(e.session());
+        for (start, end) in [(0, 2048), (6144, 8192)] {
+            let delta = rms_db(&before[start..end], &after[start..end]);
+            assert!(delta.abs() < 0.02, "outside {start}..{end} changed by {delta} dB for {points:?}");
+        }
+        let delta = rms_db(&before[2048..6144], &after[2048..6144]);
+        assert!(delta.abs() < 0.15, "inside changed by {delta} dB for {points:?}");
+    }
+}
+
+#[test]
+fn lane_points_all_inside_the_selection_keep_the_outside_level() {
+    let (mut e, t) = tone_session(&[(2048, -9.0), (6143, -9.0)]);
+    let before = rendered(e.session());
+    convert(&mut e, t, 2048, 6144);
+    let after = rendered(e.session());
+    for (start, end) in [(0, 2000), (2048, 6144), (6200, 8192)] {
+        let delta = rms_db(&before[start..end], &after[start..end]);
+        assert!(delta.abs() < 0.05, "{start}..{end} changed by {delta} dB");
+    }
+}
+
+#[test]
+fn set_point_from_drops_the_points_in_between() {
+    let (mut e, t) = tone_session(&[(100, -20.0), (150, -20.0), (200, -20.0), (250, -20.0), (300, -20.0)]);
+    e.execute("automation.set_point", &json!({"track": t.0, "from": 100, "at": 250, "value": 0.0})).unwrap();
+    // A loop wrap: `from` lies after `at`, so nothing goes.
+    e.execute("automation.set_point", &json!({"track": t.0, "from": 400, "at": 50, "value": -6.0})).unwrap();
+    let lane = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+    let points: Vec<(i64, f32)> = lane.points.iter().map(|p| (p.at, p.value)).collect();
+    assert_eq!(points, [(50, -6.0), (100, -20.0), (250, 0.0), (300, -20.0)]);
+}
+
+#[test]
+fn clip_gain_points_inside_the_selection_are_kept() {
+    let (mut e, t) = tone_session(&[(0, -6.0), (8192, -6.0)]);
+    let clip = e.session().track(t).unwrap().clips()[0].id;
+    e.session_mut().find_clip_mut(clip).unwrap().gain_env = vec![(3000, 0.0), (4000, -20.0), (5000, 0.0)];
+    let before = rendered(e.session());
+    convert(&mut e, t, 2048, 6144);
+    let after = rendered(e.session());
+    for (start, end) in [(2048, 3000), (3500, 4500), (5000, 6144)] {
+        let delta = rms_db(&before[start..end], &after[start..end]);
+        assert!(delta.abs() < 0.2, "{start}..{end} changed by {delta} dB");
+    }
+}
+
+#[test]
+fn clip_gain_to_volume_keeps_the_existing_lane() {
+    let clip_gain_to_volume = |points: &[(i64, f32)], env: Vec<(i64, f32)>| {
+        let (mut e, t) = tone_session(points);
+        let clip = e.session().track(t).unwrap().clips()[0].id;
+        let c = e.session_mut().find_clip_mut(clip).unwrap();
+        c.gain_db = 6.0;
+        c.gain_env = env;
+        let before = rendered(e.session());
+        e.execute("automation.clip_gain_to_volume", &json!({"track": t.0, "start": 0, "end": 8192})).unwrap();
+        let after = rendered(e.session());
+        assert!(e.session().find_clip(clip).unwrap().1.gain_db == 0.0);
+        (before, after)
+    };
+    let (before, after) = clip_gain_to_volume(&[(0, -6.0), (8192, -6.0)], Vec::new());
+    let delta = rms_db(&before, &after);
+    assert!(delta.abs() < 0.02, "level changed by {delta} dB");
+
+    // A moving lane keeps its shape, and its points inside the clip carry the gain.
+    let (before, after) = clip_gain_to_volume(&[(0, -12.0), (4096, -6.0), (8192, -12.0)], Vec::new());
+    for (start, end) in [(0, 2048), (2048, 4096), (4096, 6144), (6144, 8192)] {
+        let delta = rms_db(&before[start..end], &after[start..end]);
+        assert!(delta.abs() < 0.1, "{start}..{end} changed by {delta} dB");
+    }
+
+    // The clip's own gain envelope rides on the lane value as well.
+    let (before, after) = clip_gain_to_volume(&[(0, -6.0), (8192, -6.0)], vec![(2000, 0.0), (6000, -10.0)]);
+    for (start, end) in [(3900, 4100), (5000, 5200)] {
+        let delta = rms_db(&before[start..end], &after[start..end]);
+        assert!(delta.abs() < 0.2, "{start}..{end} changed by {delta} dB");
+    }
+}
+
+#[test]
+fn clip_gain_to_volume_holds_the_envelope_ends_out_to_the_clip_edges() {
+    let (mut e, t) = tone_session(&[(0, -6.0), (8192, -6.0)]);
+    let clip = e.session().track(t).unwrap().clips()[0].id;
+    let c = e.session_mut().find_clip_mut(clip).unwrap();
+    c.gain_db = 6.0;
+    c.gain_env = vec![(2000, 0.0), (6000, -10.0)];
+    let before = rendered(e.session());
+    e.execute("automation.clip_gain_to_volume", &json!({"track": t.0, "start": 0, "end": 8192})).unwrap();
+    let after = rendered(e.session());
+    for (start, end) in [(0, 1000), (1000, 2000), (6000, 7000), (7000, 8192)] {
+        let delta = rms_db(&before[start..end], &after[start..end]);
+        assert!(delta.abs() < 0.2, "{start}..{end} changed by {delta} dB");
+    }
+}
+
+#[test]
+fn clip_gain_to_volume_leaves_audio_outside_the_clip_alone() {
+    // Three clips in a row; only the middle one is converted, and the lane extends past it on both sides.
+    let (mut e, t) = tone_session(&[(0, -6.0), (16384, -6.0)]);
+    let (middle, last) = (e.session_mut().new_clip_id(), e.session_mut().new_clip_id());
+    let pl = e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap();
+    if let Some(c) = pl.clips.first_mut() {
+        c.length = 2048;
+    }
+    pl.clips.push(Clip::audio(middle, "mid", SourceId(910), 2048, 2048, 4096));
+    pl.clips.push(Clip::audio(last, "end", SourceId(910), 6144, 6144, 2048));
+    e.session_mut().find_clip_mut(middle).unwrap().gain_db = 6.0;
+    let before = rendered(e.session());
+    e.execute("automation.clip_gain_to_volume", &json!({"track": t.0, "start": 2048, "end": 6144})).unwrap();
+    let after = rendered(e.session());
+    assert!(e.session().find_clip(middle).unwrap().1.gain_db == 0.0);
+    for (start, end) in [(0, 2040), (2056, 6136), (6152, 8192)] {
+        let delta = rms_db(&before[start..end], &after[start..end]);
+        assert!(delta.abs() < 0.1, "{start}..{end} changed by {delta} dB");
+    }
+}
+
+#[test]
+fn insert_params_rejects_unknown_and_non_numeric_keys() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({})).unwrap();
+    let t = e.session().tracks[0].id.0;
+    e.execute("mix.insert", &json!({"track": t, "slot": 0, "plugin": "gain"})).unwrap();
+    fn gain(e: &Engine) -> f32 {
+        e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().params["gain"]
+    }
+
+    // A typo names no parameter: the call fails and says which key.
+    let err = e.execute("mix.insert_params", &json!({"track": t, "slot": 0, "params": {"gain_db": -14.0}})).unwrap_err();
+    assert!(err.to_string().contains("gain_db"), "{err}");
+
+    // Mixed keys fail as a whole and change nothing.
+    let err = e.execute("mix.insert_params", &json!({"track": t, "slot": 0, "params": {"gain": -14.0, "width": 1.0}})).unwrap_err();
+    assert!(err.to_string().contains("width"), "{err}");
+    assert_eq!(gain(&e), 0.0);
+
+    // Non-numeric and non-finite values are rejected too.
+    assert!(e.execute("mix.insert_params", &json!({"track": t, "slot": 0, "params": {"gain": "loud"}})).is_err());
+    assert!(e.execute("mix.insert_params", &json!({"track": t, "slot": 0, "params": {"gain": null}})).is_err());
+    assert_eq!(gain(&e), 0.0);
+
+    // Correct keys still apply, clamped to the parameter range.
+    let r = e.execute("mix.insert_params", &json!({"track": t, "slot": 0, "params": {"gain": -14.0}})).unwrap();
+    assert_eq!(r["set"], 1);
+    assert_eq!(gain(&e), -14.0);
+    e.execute("mix.insert_params", &json!({"track": t, "slot": 0, "params": {"gain": 999.0}})).unwrap();
+    assert_eq!(gain(&e), 24.0);
+
+    // Empty params with a preset name still recall (the rename path).
+    e.execute("mix.insert_params", &json!({"track": t, "slot": 0, "params": {}, "preset": "Saved"})).unwrap();
+    assert_eq!(e.session().tracks[0].mixer.inserts[0].as_ref().unwrap().preset, "Saved");
+}
+
+#[test]
+fn copy_to_send_rejects_an_invalid_send_slot() {
+    let mut e = crate::demo::demo_engine();
+    let history = e.undo_history().len();
+    let lanes = |e: &Engine| e.session().tracks.iter().filter(|t| t.lane(&AutoParam::SendLevel(0)).is_some_and(|l| !l.points.is_empty())).count();
+    let before = lanes(&e);
+    for bad_params in [json!({"track": "Kick", "send": 99}), json!({"track": "Kick", "send": "zz"})] {
+        let r = e.execute("automation.copy_to_send", &bad_params);
+        assert!(r.is_err(), "{bad_params} accepted: {r:?}");
+        assert_eq!(e.undo_history().len(), history, "{bad_params} pushed an undo step");
+        assert_eq!(lanes(&e), before, "{bad_params} edited Send A");
+    }
+    // No `send` (the menu item's call) still means Send A.
+    e.execute("automation.copy_to_send", &json!({"track": "Kick"})).unwrap();
+    assert_eq!(lanes(&e), before + 1);
+    // A valid slot still copies.
+    e.execute("automation.copy_to_send", &json!({"track": "Kick", "send": "a"})).unwrap();
+    assert_eq!(lanes(&e), before + 1);
+}
+
+#[test]
+fn retargeting_a_send_keeps_its_settings() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Gtr", "format": "mono"})).unwrap();
+    e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
+    e.execute("mix.send", &json!({"track": "Gtr", "slot": 0, "bus": "Verb", "level_db": -9.0, "pre_fader": true})).unwrap();
+    e.execute("mix.send_level", &json!({"track": "Gtr", "slot": 0, "pan": 0.5, "mute": true})).unwrap();
+    e.execute("mix.new_bus", &json!({"name": "Delay"})).unwrap();
+    e.execute("mix.send", &json!({"track": "Gtr", "slot": 0, "bus": "Delay"})).unwrap();
+    let sl = e.session().tracks[0].mixer.sends[0].clone().unwrap();
+    let delay = e.session().busses.iter().find(|b| b.name == "Delay").unwrap().id;
+    assert_eq!(sl.target, soundz_model::Route::Bus(delay));
+    assert_eq!((sl.level_db, sl.pan, sl.mute, sl.pre_fader), (-9.0, 0.5, true, true));
+}
+
+#[test]
+fn a_new_bus_refuses_names_routing_reads_as_built_in_routes() {
+    let mut e = Engine::default();
+    let before = serde_json::to_value(e.session()).unwrap();
+    for word in ["None", "no input", "NO OUTPUT", "Main", "out 1-2", "MASTER", " Main "] {
+        let err = e.execute("mix.new_bus", &json!({"name": word})).unwrap_err().to_string();
+        assert!(err.contains(word.trim()) && err.contains("reserved"), "{word}: {err}");
+    }
+    assert_eq!(serde_json::to_value(e.session()).unwrap(), before, "a refused name changes nothing");
+    e.execute("mix.new_bus", &json!({"name": "Main 2"})).unwrap();
+    let bus = e.session().bus_by_name("Main 2").unwrap().id;
+    assert_eq!(super::super::track::parse_route(e.session(), "Main 2"), soundz_model::Route::Bus(bus));
+}
+
+#[test]
+fn a_new_send_starts_at_the_documented_level() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Vox", "format": "mono"})).unwrap();
+    e.execute("mix.new_bus", &json!({"name": "Rev"})).unwrap();
+    e.execute("mix.send", &json!({"track": "Vox", "bus": "Rev"})).unwrap();
+    let level = e.session().tracks[0].mixer.sends[0].as_ref().unwrap().level_db;
+    assert_eq!(level, -144.0);
+    let doc = crate::cmd::command_specs().iter().find(|c| c.id == "mix.send").unwrap().params;
+    assert!(doc.contains("level_db?: -144..12, default -144 (silent;"), "{doc}");
+}
+
+fn grouped_demo() -> Engine {
+    let mut e = crate::demo::demo_engine();
+    e.execute("mix.volume", &json!({"tracks": [3], "db": 0.0})).unwrap();
+    e.execute("mix.volume", &json!({"tracks": [6], "db": 0.0})).unwrap();
+    e.execute("track.group", &json!({"tracks": [3, 6]})).unwrap();
+    e
+}
+
+fn volumes(e: &Engine) -> Vec<f32> {
+    [3, 6].iter().map(|id| e.session().track(TrackId(*id)).unwrap().mixer.volume_db).collect()
+}
+
+#[test]
+fn volume_delta_on_a_whole_group_applies_once() {
+    let mut e = grouped_demo();
+    e.execute("mix.volume", &json!({"tracks": [3, 6], "delta_db": -3.0})).unwrap();
+    assert_eq!(volumes(&e), [-3.0, -3.0]);
+
+    let mut e = grouped_demo();
+    e.execute("mix.volume", &json!({"tracks": [3], "delta_db": -3.0})).unwrap();
+    assert_eq!(volumes(&e), [-3.0, -3.0]);
+}
+
+#[test]
+fn volume_absolute_on_a_whole_group_keeps_offsets() {
+    let mut e = grouped_demo();
+    e.session_mut().track_mut(TrackId(6)).unwrap().mixer.volume_db = -2.0;
+    e.execute("mix.volume", &json!({"tracks": [3, 6], "db": -10.0})).unwrap();
+    assert_eq!(volumes(&e), [-10.0, -12.0]);
+}
+
+/// The fader stops at +12 dB; the reply says what each track got, and when a value was held at a stop.
+#[test]
+fn volume_held_at_the_fader_stop_is_reported() {
+    let mut e = grouped_demo();
+    let r = e.execute("mix.volume", &json!({"tracks": [3], "db": -6.0})).unwrap();
+    assert_eq!((r["volumes"].clone(), r["clamped"].clone()), (json!([{"track": 3, "db": -6.0}]), json!(false)));
+    let r = e.execute("mix.volume", &json!({"tracks": [3], "db": 15.0})).unwrap();
+    assert_eq!((r["volumes"].clone(), r["clamped"].clone()), (json!([{"track": 3, "db": 12.0}]), json!(true)));
+    assert_eq!(volumes(&e), [12.0, 12.0]);
+    // A group member held at the stop counts too.
+    let mut e = grouped_demo();
+    e.session_mut().track_mut(TrackId(6)).unwrap().mixer.volume_db = 6.0;
+    let r = e.execute("mix.volume", &json!({"tracks": [3], "db": 10.0})).unwrap();
+    assert_eq!(r["clamped"], json!(true));
+    assert_eq!(volumes(&e), [10.0, 12.0]);
+    // Both grouped targets are listed, each at the value it ended with.
+    let mut e = grouped_demo();
+    e.session_mut().track_mut(TrackId(6)).unwrap().mixer.volume_db = -2.0;
+    let r = e.execute("mix.volume", &json!({"tracks": [3, 6], "db": -10.0})).unwrap();
+    assert_eq!(r["volumes"], json!([{"track": 3, "db": -10.0}, {"track": 6, "db": -12.0}]));
+}
+
+#[test]
+fn clear_with_unknown_param_keeps_lanes() {
+    let (mut e, t) = tone_session(&[(0, -6.0), (100, -3.0)]);
+    e.session_mut().track_mut(t).unwrap().lane_mut(&AutoParam::Pan(0)).set_point(0, 0.5);
+    e.session_mut().edit.selection = Range::new(0, 0);
+    let count = |e: &Engine| e.session().track(t).unwrap().automation.iter().map(|l| l.points.len()).sum::<usize>();
+    let r = e.execute("automation.clear", &json!({"track": t.0, "param": "volum"}));
+    assert!(r.is_err(), "unknown param succeeded: {r:?}");
+    assert_eq!(count(&e), 3, "unknown param changed the lanes");
+    e.execute("automation.clear", &json!({"track": t.0, "param": "volume"})).unwrap();
+    assert_eq!(count(&e), 1, "named param cleared the wrong lanes");
+    e.execute("automation.clear", &json!({"track": t.0})).unwrap();
+    assert_eq!(count(&e), 0, "absent param must still clear every lane");
+}
+
+#[test]
+fn send_rejects_unknown_bus() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Gtr", "format": "mono"})).unwrap();
+    e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
+    let err = e.execute("mix.send", &json!({"track": "Gtr", "bus": "Nowhere"})).unwrap_err();
+    assert!(err.to_string().contains("no bus named \"Nowhere\""), "{err}");
+    assert_eq!(e.session().busses.len(), 1);
+    assert!(e.session().tracks[0].mixer.sends.iter().all(Option::is_none));
+    e.execute("mix.send", &json!({"track": "Gtr", "bus": "verb"})).unwrap();
+    assert_eq!(e.session().busses.len(), 1);
+}
+
+#[test]
+fn insert_and_send_reject_invalid_slot() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Gtr", "format": "mono"})).unwrap();
+    e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
+    for slot in [json!(12), json!("k"), json!("x1")] {
+        let r = e.execute("mix.insert", &json!({"track": "Gtr", "slot": slot, "plugin": "compressor"}));
+        assert!(r.is_err(), "insert slot {slot} accepted: {r:?}");
+    }
+    for slot in [json!(12), json!("k")] {
+        let r = e.execute("mix.send", &json!({"track": "Gtr", "slot": slot, "bus": "Verb"}));
+        assert!(r.is_err(), "send slot {slot} accepted: {r:?}");
+    }
+    let mixer = &e.session().tracks[0].mixer;
+    assert!(mixer.inserts.iter().all(Option::is_none));
+    assert!(mixer.sends.iter().all(Option::is_none));
+
+    // Leaving `slot` out still picks the first free slot.
+    let r = e.execute("mix.insert", &json!({"track": "Gtr", "plugin": "compressor"})).unwrap();
+    assert_eq!(r["slot"], 0);
+    let r = e.execute("mix.send", &json!({"track": "Gtr", "bus": "Verb"})).unwrap();
+    assert_eq!(r["slot"], 0);
+}
+
+#[test]
+fn indexed_envelope_lookup_matches_the_walk() {
+    let envs: [Vec<(i64, f32)>; 5] = [
+        Vec::new(),
+        vec![(100, -3.0)],
+        vec![(0, 0.0), (100, -6.0), (100, 3.0), (250, -12.0), (900, 1.0)],
+        // Out of order, as a hand-edited session file may hold.
+        vec![(500, -1.0), (100, -6.0), (700, 4.0), (300, 2.0), (700, -9.0), (50, 0.5)],
+        (0..200).map(|i| ((i * 37) % 1000, (i as f32 * 0.7).sin() * 12.0)).collect(),
+    ];
+    for env in &envs {
+        let lookup = EnvLookup::new(env);
+        for at in -20..1100 {
+            assert_eq!(lookup.db(at).to_bits(), env_db(env, at).to_bits(), "{env:?} at {at}");
+        }
+    }
+}
+
+#[test]
+fn clip_gain_to_volume_with_a_large_envelope_stays_fast() {
+    let (mut e, t) = tone_session(&[]);
+    let clip = e.session().track(t).unwrap().clips()[0].id;
+    let n = 200_000i64;
+    let c = e.session_mut().find_clip_mut(clip).unwrap();
+    c.length = n * 5 + 10;
+    c.gain_env = (0..n).map(|i| (i * 5, if i % 2 == 0 { -6.0 } else { 0.0 })).collect();
+    let start = std::time::Instant::now();
+    e.execute("automation.clip_gain_to_volume", &json!({"track": t.0, "start": 0, "end": n * 5 + 10})).unwrap();
+    assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
+    let lane = e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap();
+    assert!(lane.points.len() as i64 >= n);
+}
+
+/// A stereo track has a panner per channel. `mix.pan` without `index` used to move only the left
+/// one, which folded the left channel into the right.
+#[test]
+fn panning_a_stereo_track_names_the_channel() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"name": "Pad", "format": "stereo"})).unwrap();
+    e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap();
+    let pans = |e: &Engine, name: &str| e.session().tracks.iter().find(|t| t.name == name).map(|t| t.mixer.pan.clone());
+    assert!(e.execute("mix.pan", &json!({"tracks": ["Pad"], "pan": -0.3})).is_err());
+    assert_eq!(pans(&e, "Pad"), Some(vec![-1.0, 1.0]), "a refused pan leaves the track alone");
+    e.execute("mix.pan", &json!({"tracks": ["Pad"], "pan": -0.3, "index": 1})).unwrap();
+    assert_eq!(pans(&e, "Pad"), Some(vec![-1.0, -0.3]));
+    // A whole number written as a float counts; a fraction is an error (1.4 used to round to 1).
+    assert!(e.execute("mix.pan", &json!({"tracks": ["Pad"], "pan": 0.9, "index": 1.4})).is_err());
+    assert_eq!(pans(&e, "Pad"), Some(vec![-1.0, -0.3]));
+    e.execute("mix.pan", &json!({"tracks": ["Pad"], "pan": 0.9, "index": 1.0})).unwrap();
+    assert_eq!(pans(&e, "Pad"), Some(vec![-1.0, 0.9]));
+    // `null` means no index, as with `slot`, so a stereo track still needs one.
+    assert!(e.execute("mix.pan", &json!({"tracks": ["Pad"], "pan": 0.0, "index": null})).is_err());
+    // A mono track has one panner: no index needed, and any other index is an error, not a no-op.
+    e.execute("mix.pan", &json!({"tracks": ["Vox"], "pan": 0.25, "index": null})).unwrap();
+    assert_eq!(pans(&e, "Vox"), Some(vec![0.25]));
+    e.execute("mix.pan", &json!({"tracks": ["Vox"], "pan": 0.5})).unwrap();
+    assert_eq!(pans(&e, "Vox"), Some(vec![0.5]));
+    for index in [json!(1), json!(2), json!(-1), json!("1"), json!(0.4)] {
+        assert!(e.execute("mix.pan", &json!({"tracks": ["Vox"], "pan": 0.0, "index": index})).is_err(), "index {index}");
+    }
+    // One stereo track without an index stops the whole command.
+    assert!(e.execute("mix.pan", &json!({"tracks": ["Vox", "Pad"], "pan": 0.2})).is_err());
+    assert_eq!(pans(&e, "Vox"), Some(vec![0.5]));
+}
+
+/// Live input toggles stay outside document history in both enabled and disabled states.
+#[test]
+fn live_input_states_are_transient_and_survive_document_history() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({})).unwrap();
+    let track = e.session().tracks[0].id;
+    e.mark_clean();
+    let history = e.undo_history();
+
+    e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": true})).unwrap();
+    e.execute("track.set_record_to_input_only", &json!({})).unwrap();
+    let mixer = &e.session().track(track).unwrap().mixer;
+    assert!(mixer.record_arm && mixer.input_monitor);
+    assert!(!e.is_dirty(), "live input state is not a document change");
+    assert_eq!(e.undo_history(), history, "live input state has no Undo entry");
+
+    // A later document edit captures a full Session snapshot. Undoing or redoing it must not
+    // resurrect the live state that happened to be present when that snapshot was taken.
+    e.execute("mix.volume", &json!({"tracks": [track.0], "db": -6.0})).unwrap();
+    e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": false})).unwrap();
+    e.execute("mix.input_monitor", &json!({"tracks": [track.0], "value": false})).unwrap();
+    assert!(e.is_dirty());
+
+    assert!(e.undo());
+    let mixer = &e.session().track(track).unwrap().mixer;
+    assert!(!mixer.record_arm && !mixer.input_monitor);
+    assert!(!e.is_dirty(), "undo returned to the saved document");
+
+    assert!(e.redo());
+    let mixer = &e.session().track(track).unwrap().mixer;
+    assert!(!mixer.record_arm && !mixer.input_monitor);
+    assert!(e.is_dirty());
+
+    // Live states that are enabled after another document edit survive both directions too.
+    e.execute("mix.volume", &json!({"tracks": [track.0], "db": -12.0})).unwrap();
+    e.execute("mix.record_arm", &json!({"tracks": [track.0], "value": true})).unwrap();
+    e.execute("mix.input_monitor", &json!({"tracks": [track.0], "value": true})).unwrap();
+
+    assert!(e.undo());
+    let mixer = &e.session().track(track).unwrap().mixer;
+    assert!(mixer.record_arm && mixer.input_monitor);
+
+    assert!(e.redo());
+    let mixer = &e.session().track(track).unwrap().mixer;
+    assert!(mixer.record_arm && mixer.input_monitor);
+}
+
+/// Returning to a saved point stays clean with independently enabled live flags on each track.
+#[test]
+fn live_input_states_keep_saved_history_points_clean() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 2})).unwrap();
+    let (a, b) = (e.session().tracks[0].id, e.session().tracks[1].id);
+    e.mark_clean();
+    e.execute("mix.volume", &json!({"tracks": [a.0], "db": -6.0})).unwrap();
+    e.execute("mix.record_arm", &json!({"tracks": [a.0], "value": true})).unwrap();
+    e.execute("mix.input_monitor", &json!({"tracks": [b.0], "value": true})).unwrap();
+    assert!(e.undo());
+    assert!(!e.is_dirty(), "live flags cannot dirty the saved point reached by Undo");
+    for redo in [true, false, true] {
+        assert!(if redo { e.redo() } else { e.undo() });
+        let a = &e.session().track(a).unwrap().mixer;
+        let b = &e.session().track(b).unwrap().mixer;
+        assert!(a.record_arm && !a.input_monitor);
+        assert!(!b.record_arm && b.input_monitor);
+        assert_eq!(e.is_dirty(), redo);
+    }
+    e.mark_clean();
+    e.execute("mix.record_arm", &json!({"tracks": [a.0], "value": false})).unwrap();
+    e.execute("mix.input_monitor", &json!({"tracks": [b.0], "value": false})).unwrap();
+    assert!(!e.is_dirty());
+    assert!(e.undo());
+    assert!(e.is_dirty());
+    assert!(e.redo());
+    assert!(!e.is_dirty(), "Redo to a saved armed snapshot stays clean after disarming");
+}
+
+/// Restoring a missing track never resurrects its historical arm or monitoring flags.
+#[test]
+fn live_input_states_of_restored_tracks_start_disabled() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 2})).unwrap();
+    let (a, b) = (e.session().tracks[0].id, e.session().tracks[1].id);
+    e.execute("mix.record_arm", &json!({"tracks": [a.0], "value": true})).unwrap();
+    e.execute("mix.input_monitor", &json!({"tracks": [b.0], "value": true})).unwrap();
+    e.execute("track.delete", &json!({"tracks": [a.0]})).unwrap();
+    assert!(e.undo());
+    let mixer = &e.session().track(a).unwrap().mixer;
+    assert!(!mixer.record_arm && !mixer.input_monitor);
+    assert!(e.session().track(b).unwrap().mixer.input_monitor);
+    assert!(e.redo());
+    assert!(e.undo());
+    assert!(!e.session().track(a).unwrap().mixer.record_arm);
+
+    e.execute("track.new", &json!({})).unwrap();
+    let c = e.session().tracks.last().unwrap().id;
+    e.execute("mix.record_arm", &json!({"tracks": [c.0], "value": true})).unwrap();
+    e.execute("mix.input_monitor", &json!({"tracks": [c.0], "value": true})).unwrap();
+    assert!(e.undo());
+    assert!(e.session().track(c).is_none());
+    assert!(e.redo());
+    let mixer = &e.session().track(c).unwrap().mixer;
+    assert!(!mixer.record_arm && !mixer.input_monitor);
+    assert!(e.session().track(b).unwrap().mixer.input_monitor);
+}
+
+#[test]
+fn cleanq_bands_are_set_through_the_parameter_commands() {
+    // The tone is about 535 Hz. With every band off CleanQ is transparent; one bell set through
+    // `mix.insert_param`, in units, boosts it by its gain.
+    let (mut e, t) = tone_session(&[]);
+    let dry = rendered(e.session());
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "cleanq"})).unwrap();
+    let off = rms_db(&dry, &rendered(e.session()));
+    assert!(off.abs() < 0.1, "every band off: {off} dB");
+    for (param, value) in [("b01_on", 2.0), ("b01_type", 0.0), ("b01_freq", 535.0), ("b01_gain", 12.0)] {
+        e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": param, "value": value})).unwrap();
+    }
+    let boosted = rms_db(&dry, &rendered(e.session()));
+    assert!((boosted - 12.0).abs() < 1.0, "a +12 dB bell on the tone: {boosted} dB");
+}
+
+/// Three tracks; `used[t]` lists the slots that hold a plugin on track `t`.
+fn bypass_session(used: [&[usize]; 3]) -> (Engine, Vec<TrackId>) {
+    let mut s = Session::default();
+    let ids: Vec<TrackId> = ["One", "Two", "Three"].iter().map(|n| s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(n))).collect();
+    let mut e = Engine::new(s);
+    for (t, slots) in ids.iter().zip(used) {
+        for &slot in slots {
+            e.execute("mix.insert", &json!({"track": t.0, "slot": slot, "plugin": "gain"})).unwrap();
+        }
+    }
+    (e, ids)
+}
+
+fn bypassed(e: &Engine, t: TrackId) -> Vec<Option<bool>> {
+    e.session().track(t).unwrap().mixer.inserts.iter().map(|i| i.as_ref().map(|i| i.bypass)).collect()
+}
+
+#[test]
+fn bypass_without_a_value_flips_each_slot_and_with_one_sets_them_alike() {
+    let (mut e, t) = bypass_session([&[0, 1, 3], &[], &[]]);
+    e.execute("mix.insert_bypass", &json!({"track": t[0].0, "slot": "a"})).unwrap();
+    // A mixed run swaps its states; the empty slot between is skipped, not an error.
+    e.execute("mix.insert_bypass", &json!({"track": t[0].0, "slots": ["a", "b", "c", "d"]})).unwrap();
+    assert_eq!(&bypassed(&e, t[0])[..4], [Some(false), Some(true), None, Some(true)]);
+    let r = e.execute("mix.insert_bypass", &json!({"track": t[0].0, "slots": [0, 1, 2, 3], "value": false})).unwrap();
+    assert_eq!(&bypassed(&e, t[0])[..4], [Some(false), Some(false), None, Some(false)]);
+    assert_eq!(r["changed"].as_array().map(Vec::len), Some(3));
+}
+
+#[test]
+fn bypass_reaches_all_tracks_or_only_the_selected_ones() {
+    let (mut e, t) = bypass_session([&[2], &[2], &[1]]);
+    e.session_mut().edit.selected_tracks = vec![t[1]];
+    e.execute("mix.insert_bypass", &json!({"tracks": "selected", "slot": "c"})).unwrap();
+    assert_eq!([bypassed(&e, t[0])[2], bypassed(&e, t[1])[2]], [Some(false), Some(true)]);
+    e.execute("mix.insert_bypass", &json!({"tracks": "all", "slot": "c"})).unwrap();
+    assert_eq!([bypassed(&e, t[0])[2], bypassed(&e, t[1])[2]], [Some(true), Some(false)], "each flips on its own");
+    assert_eq!(bypassed(&e, t[2])[1], Some(false), "another slot letter is left alone");
+}
+
+#[test]
+fn a_bypass_across_tracks_and_slots_is_one_undo_step() {
+    let (mut e, t) = bypass_session([&[0, 1], &[0], &[0]]);
+    let before: Vec<_> = t.iter().map(|&t| bypassed(&e, t)).collect();
+    e.execute("mix.insert_bypass", &json!({"tracks": "all", "slots": ["a", "b"], "value": true})).unwrap();
+    assert!(t.iter().all(|&t| bypassed(&e, t).iter().flatten().all(|b| *b)));
+    assert!(e.undo());
+    assert_eq!(t.iter().map(|&t| bypassed(&e, t)).collect::<Vec<_>>(), before);
+}
+
+#[test]
+fn bypass_refuses_bad_targets_and_reaching_no_plugin() {
+    let (mut e, t) = bypass_session([&[0], &[], &[]]);
+    let one = t[0].0;
+    for p in [
+        json!({"track": one, "slot": "k"}),
+        json!({"track": one, "slots": []}),
+        json!({"track": one, "slots": ["a", 12]}),
+        json!({"track": one, "slot": "a", "slots": ["a"]}),
+        json!({"track": one}),
+        json!({"tracks": "some", "slot": "a"}),
+        json!({"tracks": 3, "slot": "a"}),
+        json!({"track": one, "tracks": [one], "slot": "a"}),
+        json!({"track": one, "slot": "a", "value": "yes"}),
+        json!({"tracks": "selected", "slot": "a"}),
+        json!({"track": one, "slot": "b"}),
+        json!({"tracks": [t[1].0, t[2].0], "slots": ["a", "b"]}),
+    ] {
+        assert!(e.execute("mix.insert_bypass", &p).is_err(), "{p} should be refused");
+    }
+    assert_eq!(bypassed(&e, t[0])[0], Some(false), "a refused call changes nothing");
+}
+
+/// With several tracks selected, a call without `tracks` keeps the single-track behaviour it always
+/// had: the first selected track, and its singular `bypass` result. Several tracks only when asked.
+#[test]
+fn a_bypass_without_tracks_reaches_only_the_first_selected_track() {
+    let (mut e, t) = bypass_session([&[0], &[0], &[0]]);
+    e.session_mut().edit.selected_tracks = vec![t[1], t[2]];
+    let r = e.execute("mix.insert_bypass", &json!({"slot": 0})).unwrap();
+    assert_eq!(r["bypass"], true, "the singular result is kept");
+    assert_eq!([bypassed(&e, t[1])[0], bypassed(&e, t[2])[0]], [Some(true), Some(false)], "only the first selected track flips");
+    let r = e.execute("mix.insert_bypass", &json!({"slot": 0, "value": false})).unwrap();
+    assert_eq!(r["bypass"], false);
+    assert_eq!(bypassed(&e, t[2])[0], Some(false));
+    // Opting in reaches every selected track, by name or as a list.
+    e.execute("mix.insert_bypass", &json!({"tracks": "selected", "slot": 0})).unwrap();
+    assert_eq!([bypassed(&e, t[1])[0], bypassed(&e, t[2])[0]], [Some(true), Some(true)]);
+    e.execute("mix.insert_bypass", &json!({"tracks": [t[1].0, t[2].0], "slot": 0})).unwrap();
+    assert_eq!([bypassed(&e, t[1])[0], bypassed(&e, t[2])[0]], [Some(false), Some(false)]);
+    assert_eq!(bypassed(&e, t[0])[0], Some(false), "an unselected track is left alone");
+}
+
+/// Clear All Solos with no track soloed leaves no undo step behind and keeps Redo (#2002).
+#[test]
+fn clearing_solos_with_none_soloed_keeps_redo() {
+    let (mut e, t) = tone_session(&[]);
+    e.execute("track.rename", &json!({"track": t.0, "name": "Lead"})).unwrap();
+    assert!(e.undo());
+    assert!(e.can_redo(), "the rename can be redone");
+    assert!(!e.session().tracks.iter().any(|t| t.mixer.solo), "nothing is soloed");
+    e.execute("mix.clear_solos", &json!({})).unwrap();
+    assert!(e.can_redo(), "a clear with nothing soloed keeps Redo");
+}
+
+/// Clear All Solos with a track soloed clears it.
+#[test]
+fn clearing_solos_clears_a_solo() {
+    let (mut e, t) = tone_session(&[]);
+    e.execute("mix.solo", &json!({"tracks": [t.0], "value": true})).unwrap();
+    e.execute("mix.clear_solos", &json!({})).unwrap();
+    assert!(!e.session().tracks.iter().any(|t| t.mixer.solo));
+}
+
+/// Audio tracks A (mono), B (stereo, slot c taken), C (mono), a MIDI track and a VCA.
+fn many_track_session() -> Engine {
+    let mut s = Session::default();
+    let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("A"));
+    let b = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("B"));
+    s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("C"));
+    s.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Keys"));
+    s.add_track(TrackKind::Vca, ChannelFormat::Mono, Some("V"));
+    s.track_mut(b).unwrap().mixer.inserts[2] = Some(Insert::new("gain"));
+    s.edit.selected_tracks = vec![a, b];
+    Engine::new(s)
+}
+
+fn plugin_in(e: &Engine, name: &str, slot: usize) -> Option<String> {
+    e.session().track_by_name(name).and_then(|t| t.mixer.inserts[slot].as_ref()).map(|i| i.plugin.clone())
+}
+
+#[test]
+fn insert_on_selected_tracks_skips_a_used_slot() {
+    let mut e = many_track_session();
+    let r = e.execute("mix.insert", &json!({"tracks": "selected", "slot": "c", "plugin": "compressor"})).unwrap();
+    assert_eq!(plugin_in(&e, "A", 2).as_deref(), Some("compressor"));
+    assert_eq!(plugin_in(&e, "B", 2).as_deref(), Some("gain"), "an occupied slot was overwritten");
+    assert_eq!(plugin_in(&e, "C", 2), None, "an unselected track was filled");
+    assert_eq!(r["inserted"].as_array().unwrap().len(), 1);
+    assert_eq!(r["skipped"][0]["name"], "B");
+    assert_eq!(r["skipped"][0]["reason"], "slot in use");
+}
+
+#[test]
+fn insert_on_all_tracks_skips_tracks_without_inserts_and_is_one_undo_step() {
+    let mut e = many_track_session();
+    let r = e.execute("mix.insert", &json!({"tracks": "all", "slot": 2, "plugin": "compressor"})).unwrap();
+    let inserted: Vec<&str> = r["inserted"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(inserted, ["A", "C"]);
+    let skipped: Vec<&str> = r["skipped"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(skipped, ["B", "Keys", "V"]);
+    assert!(e.session().track_by_name("Keys").unwrap().mixer.inserts.iter().all(Option::is_none));
+    assert!(e.undo());
+    assert_eq!(plugin_in(&e, "A", 2), None, "undo left an insert behind");
+    assert_eq!(plugin_in(&e, "C", 2), None, "undo left an insert behind");
+    assert_eq!(plugin_in(&e, "B", 2).as_deref(), Some("gain"));
+}
+
+#[test]
+fn insert_on_many_tracks_uses_one_slot_and_reports_each_width() {
+    let mut e = many_track_session();
+    // No slot: the first free slot on the first track (A: slot a), the same letter on the rest.
+    let r = e.execute("mix.insert", &json!({"tracks": ["B", "A"], "plugin": "compressor"})).unwrap();
+    assert_eq!(r["slot"], 0);
+    assert_eq!(plugin_in(&e, "A", 0).as_deref(), Some("compressor"));
+    assert_eq!(plugin_in(&e, "B", 0).as_deref(), Some("compressor"));
+    let formats: Vec<&str> = r["inserted"].as_array().unwrap().iter().map(|t| t["format"].as_str().unwrap()).collect();
+    assert_ne!(formats[0], formats[1], "each track reports its own width");
+}
+
+#[test]
+fn insert_on_many_tracks_rejects_bad_targets_without_changes() {
+    let mut e = many_track_session();
+    let before = e.session().clone();
+    let undo_before = e.undo_history().len();
+    // `track` with `tracks` is ambiguous: neither target is guessed.
+    for tracks in [json!(["B"]), json!("all"), json!("selected")] {
+        let r = e.execute("mix.insert", &json!({"track": "A", "tracks": tracks, "slot": 0, "plugin": "compressor"}));
+        assert!(r.is_err(), "`track` with `tracks: {tracks}` was accepted: {r:?}");
+    }
+    assert!(e.execute("mix.insert", &json!({"tracks": "some", "slot": 0, "plugin": "compressor"})).is_err());
+    assert!(e.execute("mix.insert", &json!({"tracks": "all", "slot": 0, "plugin": "compressor", "params": {"nope": 1}})).is_err());
+    e.session_mut().edit.selected_tracks.clear();
+    assert!(e.execute("mix.insert", &json!({"tracks": "selected", "slot": 0, "plugin": "compressor"})).is_err());
+    assert!(e.session().tracks.iter().zip(&before.tracks).all(|(a, b)| a.mixer.inserts == b.mixer.inserts));
+    assert_eq!(e.undo_history().len(), undo_before);
+}
+
+#[test]
+fn an_instrument_goes_in_no_insert_when_inserting_on_many() {
+    // Inserts get no MIDI, so a synth there would silence even an instrument track.
+    let mut e = many_track_session();
+    e.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
+    let synth = soundz_dsp::plugins().iter().find(|p| p.is_instrument).unwrap().id;
+    let r = e.execute("mix.insert", &json!({"tracks": "all", "slot": 5, "plugin": synth})).unwrap();
+    assert!(r["inserted"].as_array().unwrap().is_empty(), "{r}");
+    let synth_reason = r["skipped"].as_array().unwrap().iter().find(|t| t["name"] == "Synth").map(|t| t["reason"].clone());
+    assert_eq!(synth_reason, Some(json!("an instrument goes in the instrument slot, not an insert")));
+    assert_eq!(plugin_in(&e, "Synth", 5), None);
+}
+
+#[test]
+fn inserting_where_every_track_is_skipped_leaves_no_undo_step() {
+    let mut e = many_track_session();
+    let undo_before = e.undo_history().len();
+    let r = e.execute("mix.insert", &json!({"tracks": ["B"], "slot": "c", "plugin": "compressor"})).unwrap();
+    assert!(r["inserted"].as_array().unwrap().is_empty());
+    assert_eq!(e.undo_history().len(), undo_before);
+}
+
+/// No `slot`: the slot is chosen over every track that can take the plugin, not from the first
+/// one or the first with room. OnlyA's single free slot (a) is free on fewer tracks than b.
+#[test]
+fn an_omitted_slot_is_chosen_over_every_eligible_track() {
+    let mut s = Session::default();
+    let ids: Vec<TrackId> = ["Full", "OnlyA", "Half1", "Half2"].iter().map(|n| s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(n))).collect();
+    for (t, keep_free) in ids.iter().zip([None, Some(0), Some(1), Some(1)]) {
+        for (k, slot) in s.track_mut(*t).unwrap().mixer.inserts.iter_mut().enumerate() {
+            // Half tracks keep b onward free; OnlyA only a; Full nothing.
+            let free = match keep_free {
+                Some(0) => k == 0,
+                Some(_) => k >= 1,
+                None => false,
+            };
+            *slot = (!free).then(|| Insert::new("gain"));
+        }
+    }
+    let mut e = Engine::new(s);
+    let r = e.execute("mix.insert", &json!({"tracks": ["Full", "OnlyA", "Half1", "Half2"], "plugin": "compressor"})).unwrap();
+    assert_eq!(r["slot"], 1);
+    let inserted: Vec<(&str, &Value)> = r["inserted"].as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap(), &t["slot"])).collect();
+    assert_eq!(inserted, [("Half1", &json!(1)), ("Half2", &json!(1))], "each entry names the slot it filled");
+    let skipped: Vec<(&str, &str)> =
+        r["skipped"].as_array().unwrap().iter().map(|t| (t["name"].as_str().unwrap(), t["reason"].as_str().unwrap())).collect();
+    assert_eq!(skipped, [("Full", "no free insert slot"), ("OnlyA", "slot in use")]);
+    // The plugin went where the reply says: b on the half tracks, and OnlyA's free a stays free.
+    let plugin_at = |name: &str, k: usize| e.session().track_by_name(name).unwrap().mixer.inserts[k].as_ref().map(|i| i.plugin.clone());
+    for name in ["Half1", "Half2"] {
+        assert_eq!(plugin_at(name, 1).as_deref(), Some("compressor"), "{name}");
+    }
+    assert_eq!(plugin_at("OnlyA", 0), None);
+}
+
+/// No `slot` and no track that can take the plugin: no slot is chosen, and every track keeps its
+/// own reason, no error.
+#[test]
+fn an_omitted_slot_with_no_eligible_track_still_gives_each_reason() {
+    let mut e = many_track_session();
+    let r = e.execute("mix.insert", &json!({"tracks": ["Keys", "V"], "plugin": "compressor"})).unwrap();
+    assert!(r["slot"].is_null(), "a slot was chosen: {}", r["slot"]);
+    assert!(r["inserted"].as_array().unwrap().is_empty());
+    let reasons: Vec<&str> = r["skipped"].as_array().unwrap().iter().map(|t| t["reason"].as_str().unwrap()).collect();
+    assert_eq!(reasons, ["no inserts on this kind of track"; 2]);
+}
+
+/// The reply gives the width the strip processes: a mono instrument track renders in stereo, a
+/// mono audio track in mono.
+#[test]
+fn the_reply_reports_the_width_the_strip_processes() {
+    let mut s = Session::default();
+    s.add_track(TrackKind::Instrument, ChannelFormat::Mono, Some("Synth"));
+    s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+    let mut e = Engine::new(s);
+    let r = e.execute("mix.insert", &json!({"tracks": ["Synth", "Vox"], "slot": 0, "plugin": "compressor"})).unwrap();
+    let format = |name: &str| r["inserted"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["format"].as_str().unwrap().to_string();
+    assert_eq!(format("Synth"), ChannelFormat::Stereo.label());
+    assert_eq!(format("Vox"), ChannelFormat::Mono.label());
+}

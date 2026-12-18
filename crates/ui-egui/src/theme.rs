@@ -1,6 +1,12 @@
 //! Design tokens. Colours were chosen by eye to give a dark, studio-style look; they are ours.
 
+use craft_theme::{
+    Appearance, ColorToken, ColorTokens, Contrast, ContrastIntent, Mode, ModePins, ModeSeeds, Pins, Rgba, SeedOverrides, Seeds, Size, Status,
+    TextSize, ThemeDef, ThemeId, Variants,
+};
 use egui::{Color32, FontFamily, FontId};
+use soundz_model::EditMode;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Whether the Light palette is active. Dark is the default (the incumbent is dark-only).
@@ -101,7 +107,7 @@ impl ThemeMode {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tokens {
     pub window_bg: Color32,
     pub panel_bg: Color32,
@@ -143,6 +149,9 @@ pub struct Tokens {
     pub selection: Color32,
     pub playhead: Color32,
     pub insertion: Color32,
+    /// The playback line while the transport runs without recording: a mid grey, set well apart
+    /// from `insertion` (the edit cursor stands beside it while playing) in both themes.
+    pub playback: Color32,
     pub solo: Color32,
     pub mute: Color32,
     pub rec: Color32,
@@ -165,6 +174,13 @@ pub struct Tokens {
     pub group_border: Color32,
     /// Edit-mode cell, not selected.
     pub mode_off: Color32,
+    /// Edit-mode cell, selected: one colour per mode so the active mode reads at a glance
+    /// (see [`Tokens::edit_mode_on`]). The label on them is `mode_on_text`.
+    pub mode_shuffle: Color32,
+    pub mode_spot: Color32,
+    pub mode_slip: Color32,
+    pub mode_grid: Color32,
+    pub mode_grid_relative: Color32,
     /// Counter-panel toggle (Grid, Count Off), off.
     pub counter_off: Color32,
     /// Outline of the counter panels.
@@ -208,6 +224,8 @@ pub struct Tokens {
     pub slot_well: Color32,
     pub slot_empty: Color32,
     pub slot_face: [Color32; 2],
+    /// The marker behind a pre-fader send letter or under its compact arrow.
+    pub slot_pre_fader: Color32,
     pub slot_bypassed: [Color32; 2],
     pub slot_mark: Color32,
 }
@@ -253,6 +271,7 @@ impl Tokens {
         selection: Color32::from_rgba_premultiplied(40, 70, 110, 110),
         playhead: Color32::from_rgb(232, 60, 50),
         insertion: Color32::from_rgb(230, 230, 230),
+        playback: Color32::from_rgb(140, 140, 142),
         solo: Color32::from_rgb(222, 196, 52),
         mute: Color32::from_rgb(232, 148, 40),
         rec: Color32::from_rgb(214, 52, 46),
@@ -272,6 +291,11 @@ impl Tokens {
         menu_bar: Color32::from_rgb(22, 22, 23),
         group_border: Color32::from_rgb(8, 8, 8),
         mode_off: Color32::from_rgb(20, 36, 22),
+        mode_shuffle: Color32::from_rgb(246, 112, 102),
+        mode_spot: Color32::from_rgb(236, 148, 38),
+        mode_slip: Color32::from_rgb(92, 196, 108),
+        mode_grid: Color32::from_rgb(86, 162, 238),
+        mode_grid_relative: Color32::from_rgb(176, 134, 238),
         counter_off: Color32::from_rgb(30, 50, 32),
         counter_border: Color32::from_rgb(50, 50, 50),
         counter_rule: Color32::from_rgb(40, 40, 40),
@@ -294,6 +318,7 @@ impl Tokens {
         slot_well: Color32::from_rgb(43, 43, 43),
         slot_empty: Color32::from_rgb(39, 39, 39),
         slot_face: [Color32::from_rgb(92, 92, 92), Color32::from_rgb(75, 75, 75)],
+        slot_pre_fader: Color32::from_rgb(132, 190, 231),
         slot_bypassed: [Color32::from_rgb(66, 96, 146), Color32::from_rgb(50, 76, 120)],
         slot_mark: Color32::from_rgb(159, 159, 159),
     };
@@ -338,6 +363,7 @@ impl Tokens {
         selection: Color32::from_rgba_premultiplied(100, 145, 205, 90),
         playhead: Color32::from_rgb(210, 48, 42),
         insertion: Color32::from_rgb(35, 36, 40),
+        playback: Color32::from_rgb(110, 113, 119),
         solo: Color32::from_rgb(178, 145, 20),
         mute: Color32::from_rgb(194, 106, 22),
         rec: Color32::from_rgb(190, 42, 38),
@@ -357,6 +383,11 @@ impl Tokens {
         menu_bar: Color32::from_rgb(204, 206, 210),
         group_border: Color32::from_rgb(118, 121, 127),
         mode_off: Color32::from_rgb(202, 212, 204),
+        mode_shuffle: Color32::from_rgb(188, 48, 42),
+        mode_spot: Color32::from_rgb(176, 94, 4),
+        mode_slip: Color32::from_rgb(44, 128, 62),
+        mode_grid: Color32::from_rgb(62, 116, 180),
+        mode_grid_relative: Color32::from_rgb(124, 82, 178),
         counter_off: Color32::from_rgb(192, 212, 198),
         counter_border: Color32::from_rgb(118, 121, 127),
         counter_rule: Color32::from_rgb(188, 191, 196),
@@ -379,13 +410,108 @@ impl Tokens {
         slot_well: Color32::from_rgb(212, 214, 218),
         slot_empty: Color32::from_rgb(198, 200, 205),
         slot_face: [Color32::from_rgb(244, 245, 247), Color32::from_rgb(214, 216, 220)],
+        slot_pre_fader: Color32::from_rgb(151, 200, 237),
         slot_bypassed: [Color32::from_rgb(190, 210, 240), Color32::from_rgb(160, 186, 228)],
         slot_mark: Color32::from_rgb(92, 95, 102),
     };
 
+    /// The active palette, resolved from SoundZ's built-in craft-theme definition.
     pub fn current() -> Tokens {
-        if is_light() { Self::LIGHT } else { Self::DARK }
+        RESOLVED[usize::from(is_light())]
     }
+
+    /// Fill of the edit-mode key while `mode` is the active one.
+    // ponytail: one label colour (`mode_on_text`) serves the five fills; Light needs fills dark enough for
+    // white text, so Spot is a deep orange. A per-mode label token is the way out if a fill must go lighter.
+    pub fn edit_mode_on(&self, mode: EditMode) -> Color32 {
+        match mode {
+            EditMode::Shuffle => self.mode_shuffle,
+            EditMode::Spot => self.mode_spot,
+            EditMode::Slip => self.mode_slip,
+            EditMode::Grid => self.mode_grid,
+            EditMode::GridRelative => self.mode_grid_relative,
+        }
+    }
+}
+
+/// The `Tokens` fields that are craft-theme semantic tokens. [`builtin_theme`] pins each token to the field's value
+/// in `Tokens::DARK` / `Tokens::LIGHT`, and [`Tokens::current`] reads the field back from the resolved theme. The
+/// other fields are SoundZ's own colours, which a theme cannot carry yet, so they keep the tables' values.
+const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] = [
+    (ColorToken::SurfaceBackground, |t| &mut t.window_bg),
+    (ColorToken::SurfacePanel, |t| &mut t.panel_bg),
+    (ColorToken::SurfaceRaised, |t| &mut t.panel_bg2),
+    (ColorToken::SurfaceChrome, |t| &mut t.toolbar_bg),
+    (ColorToken::SurfaceLane, |t| &mut t.playlist_bg),
+    (ColorToken::SurfaceSunken, |t| &mut t.slot_bg),
+    (ColorToken::SurfaceControl, |t| &mut t.button),
+    (ColorToken::StateHover, |t| &mut t.button_hi),
+    (ColorToken::StateSelected, |t| &mut t.row_selected),
+    (ColorToken::LineBorder, |t| &mut t.border),
+    (ColorToken::LineControlEdge, |t| &mut t.button_border),
+    (ColorToken::TextNormal, |t| &mut t.text),
+    (ColorToken::TextMuted, |t| &mut t.text_dim),
+    (ColorToken::AccentSolid, |t| &mut t.accent),
+    (ColorToken::OverlayGrid, |t| &mut t.grid_line),
+    (ColorToken::OverlayCaret, |t| &mut t.insertion),
+];
+
+/// Both palettes, resolved once: `Tokens::current` runs many times a frame and resolving derives ramps.
+static RESOLVED: LazyLock<[Tokens; 2]> = LazyLock::new(|| {
+    let theme = builtin_theme();
+    [resolve_tokens(&theme, Mode::Dark), resolve_tokens(&theme, Mode::Light)]
+});
+
+fn to_rgba(c: Color32) -> Rgba {
+    Rgba(c.to_srgba_unmultiplied())
+}
+
+/// SoundZ's look as a craft-theme definition: one theme with a dark and a light mode, each semantic token
+/// SoundZ reads pinned to its table value, seeded from SoundZ's own panel, accent and meter colours.
+pub(crate) fn builtin_theme() -> ThemeDef {
+    let pins = |palette: Tokens| -> Pins {
+        SEMANTIC
+            .iter()
+            .map(|(token, field)| {
+                let mut t = palette;
+                (*token, to_rgba(*field(&mut t)))
+            })
+            .collect()
+    };
+    let (d, l) = (Tokens::DARK, Tokens::LIGHT);
+    let status =
+        |t: &Tokens| Status { good: to_rgba(t.meter_green), warn: to_rgba(t.meter_yellow), bad: to_rgba(t.meter_red), info: to_rgba(t.accent) };
+    let light_status = status(&l);
+    ThemeDef {
+        id: ThemeId::parse("soundz").unwrap_or_else(|_| ThemeId::suite_default()),
+        name: "SoundZ".to_owned(),
+        version: 1,
+        seeds: Seeds { neutral: to_rgba(d.panel_bg), accent: to_rgba(d.accent), status: status(&d) },
+        mode_seeds: ModeSeeds {
+            light: SeedOverrides { neutral: Some(to_rgba(l.panel_bg)), accent: Some(to_rgba(l.accent)), status: light_status.map(|c| Some(*c)) },
+            dark: SeedOverrides::default(),
+        },
+        shape: None,
+        variants: Variants::Both,
+        pins: ModePins { light: pins(l), dark: pins(d) },
+        high_contrast: ModePins::default(),
+        contrast_intent: ContrastIntent::Standard,
+        icon_pack: None,
+        apps: Default::default(),
+    }
+}
+
+/// `theme` resolved for `mode`: the table's values with each [`SEMANTIC`] field taken from the resolved tokens.
+fn resolve_tokens(theme: &ThemeDef, mode: Mode) -> Tokens {
+    // Only colours are read, so size and text size do not matter.
+    let appearance = Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
+    let colors: ColorTokens = craft_theme::resolve(theme, appearance, None).tokens.color;
+    let mut t = if mode == Mode::Light { Tokens::LIGHT } else { Tokens::DARK };
+    for (token, field) in SEMANTIC {
+        let [r, g, b, a] = colors.get(token).0;
+        *field(&mut t) = Color32::from_rgba_unmultiplied(r, g, b, a);
+    }
+    t
 }
 
 /// Whether the Light palette is the active one.
@@ -393,12 +519,13 @@ pub fn is_light() -> bool {
     LIGHT_THEME.load(Ordering::Relaxed)
 }
 
-/// Resolve each frame from the integration's current OS appearance. Unknown uses Dark.
+/// Resolve each frame from the integration's current OS appearance, or on Linux the desktop's own
+/// setting when egui reports none. Unknown uses Dark.
 pub fn wants_light(ctx: &egui::Context, mode: ThemeMode) -> bool {
     match mode {
         ThemeMode::Light => true,
         ThemeMode::Dark => false,
-        ThemeMode::System => ctx.system_theme() == Some(egui::Theme::Light),
+        ThemeMode::System => crate::appearance::resolve(ctx.system_theme(), || crate::appearance::desktop_theme(ctx)) == Some(egui::Theme::Light),
     }
 }
 
@@ -507,12 +634,65 @@ mod tests {
     }
 
     #[test]
+    fn builtin_theme_resolves_to_todays_tokens() {
+        // This departs from AGENTS.md rule 28 (assert relations, not exact values) on purpose: the claim under test is
+        // that moving the source to craft-theme left the look unchanged, which is a "did not change" relation between
+        // the resolved palette and today's. `Tokens::DARK` / `Tokens::LIGHT` hold today's values; every pinned field
+        // must come back from resolution exactly as pinned, in both modes.
+        let theme = builtin_theme();
+        assert_eq!(resolve_tokens(&theme, Mode::Dark), Tokens::DARK);
+        assert_eq!(resolve_tokens(&theme, Mode::Light), Tokens::LIGHT);
+    }
+
+    #[test]
+    fn mapped_fields_are_read_from_the_resolved_theme() {
+        // Resolution starts from the tables, so the parity test above would still pass if a field stopped being
+        // read from craft-theme. This list is kept apart from `SEMANTIC` on purpose: pin each token to a colour no
+        // table uses and check the field follows it, in both modes.
+        let expected: [(ColorToken, fn(&Tokens) -> Color32); 16] = [
+            (ColorToken::SurfaceBackground, |t| t.window_bg),
+            (ColorToken::SurfacePanel, |t| t.panel_bg),
+            (ColorToken::SurfaceRaised, |t| t.panel_bg2),
+            (ColorToken::SurfaceChrome, |t| t.toolbar_bg),
+            (ColorToken::SurfaceLane, |t| t.playlist_bg),
+            (ColorToken::SurfaceSunken, |t| t.slot_bg),
+            (ColorToken::SurfaceControl, |t| t.button),
+            (ColorToken::StateHover, |t| t.button_hi),
+            (ColorToken::StateSelected, |t| t.row_selected),
+            (ColorToken::LineBorder, |t| t.border),
+            (ColorToken::LineControlEdge, |t| t.button_border),
+            (ColorToken::TextNormal, |t| t.text),
+            (ColorToken::TextMuted, |t| t.text_dim),
+            (ColorToken::AccentSolid, |t| t.accent),
+            (ColorToken::OverlayGrid, |t| t.grid_line),
+            (ColorToken::OverlayCaret, |t| t.insertion),
+        ];
+        let marker = |i: usize, mode: Mode| {
+            let i = u8::try_from(i).unwrap_or(u8::MAX);
+            Rgba([1 + i * 13, if mode == Mode::Light { 3 } else { 251 }, 255 - i * 7, 255])
+        };
+        let pins = |mode| -> Pins { expected.iter().enumerate().map(|(i, (token, _))| (*token, marker(i, mode))).collect() };
+        let mut theme = builtin_theme();
+        theme.pins = ModePins { light: pins(Mode::Light), dark: pins(Mode::Dark) };
+        for mode in [Mode::Dark, Mode::Light] {
+            let resolved = resolve_tokens(&theme, mode);
+            for (i, (token, field)) in expected.iter().enumerate() {
+                let [r, g, b, _] = marker(i, mode).0;
+                assert_eq!(field(&resolved), Color32::from_rgb(r, g, b), "{token:?} in {mode:?} must come from craft-theme");
+            }
+        }
+    }
+
+    #[test]
     fn dark_is_the_default() {
         assert_eq!(ThemeMode::default(), ThemeMode::Dark);
         assert_eq!(UiState::default().theme, ThemeMode::Dark);
+        assert_eq!(UiState::default().language, crate::localization::Language::English);
         // Prefs saved before the setting existed load as Dark.
-        let old: UiState = serde_json::from_value(json!({"show_tracks_list": true})).unwrap_or_default();
+        let old: UiState = serde_json::from_value(json!({"show_tracks_list": false})).unwrap();
         assert_eq!(old.theme, ThemeMode::Dark);
+        assert_eq!(old.language, crate::localization::Language::English);
+        assert!(!old.show_tracks_list);
     }
 
     #[test]
@@ -543,6 +723,34 @@ mod tests {
         assert_eq!(app.ui.theme, ThemeMode::Light);
         assert_eq!(app.run("ui.theme", json!({"mode": "system"})), Ok(json!({"mode": "system"})));
         assert!(crate::menus::UI_COMMANDS.iter().any(|c| c.0 == "ui.theme"));
+    }
+
+    #[test]
+    fn language_command_sets_reports_and_validates_the_language() {
+        let mut app = SoundApp::new(soundz_engine::Engine::default(), None, Services::default());
+        assert_eq!(app.run("ui.language", json!({})), Ok(json!({"language": "en"})));
+        assert_eq!(app.run("ui.language", json!({"language": "pt-BR"})), Ok(json!({"language": "pt-BR"})));
+        assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
+        assert!(app.run("ui.language", json!({"language": "xx"})).is_err());
+        assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
+        assert!(crate::menus::UI_COMMANDS.iter().any(|command| command.0 == "ui.language"));
+        assert_eq!(app.run("ui.language", json!({"language": "zh-Hans"})), Ok(json!({"language": "zh-Hans"})));
+        assert_eq!(app.ui.language, crate::localization::Language::SimplifiedChinese);
+    }
+
+    #[test]
+    fn language_survives_state_round_trip_and_configuration_recall() {
+        let mut app = SoundApp::new(soundz_engine::Engine::default(), None, Services::default());
+        let _ = app.run("ui.language", json!({"language": "pt-BR"}));
+        let saved = serde_json::to_value(&app.ui).unwrap_or_default();
+        assert_eq!(saved["language"], "pt-BR");
+        let restored: crate::UiState = serde_json::from_value(saved.clone()).unwrap_or_default();
+        assert_eq!(restored.language, crate::localization::Language::PortugueseBrazil);
+        // Language is a global preference like the theme: a saved configuration never changes it.
+        let mut snapshot = saved;
+        snapshot["language"] = json!("en");
+        assert_eq!(crate::panels::windows::recall_configuration(&mut app, &snapshot), Ok(()));
+        assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
     }
 
     #[test]
@@ -590,12 +798,14 @@ mod tests {
         let appearances = [Some(egui::Theme::Light), Some(egui::Theme::Dark), Some(egui::Theme::Light), None];
         for initial in [Some(egui::Theme::Light), Some(egui::Theme::Dark), None] {
             let ctx = egui::Context::default();
+            crate::framework::install_headless(&ctx);
             let mut app = SoundApp::new(soundz_engine::Engine::default(), None, Services::default());
             app.ui = serde_json::from_value(json!({"theme": "system"})).unwrap();
             frame(&mut app, &ctx, initial, initial == Some(egui::Theme::Light));
         }
 
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let mut engine = soundz_engine::demo::demo_engine();
         let track = engine.session_mut().tracks.first_mut().unwrap();
         track.color = [19, 83, 147];
@@ -616,6 +826,38 @@ mod tests {
                 assert_eq!(is_light(), latest == egui::Theme::Light);
                 assert_eq!(ctx.global_style().visuals.dark_mode, latest != egui::Theme::Light);
                 frame(&mut app, &ctx, Some(latest), latest == egui::Theme::Light);
+            }
+        }
+    }
+
+    #[test]
+    fn each_edit_mode_has_its_own_readable_active_colour() {
+        // WCAG relative luminance and contrast ratio.
+        fn lum(c: Color32) -> f64 {
+            let lin = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        }
+        fn contrast(a: Color32, b: Color32) -> f64 {
+            let (a, b) = (lum(a), lum(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
+        let modes = [EditMode::Shuffle, EditMode::Spot, EditMode::Slip, EditMode::Grid, EditMode::GridRelative];
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            for (i, a) in modes.into_iter().enumerate() {
+                let fill = t.edit_mode_on(a);
+                assert_ne!(fill, t.mode_off, "{name}: {a:?} active must differ from inactive");
+                // Small bold label: WCAG AA wants 4.5:1, at rest and at both ends of the pressed gradient.
+                let pressed = crate::widgets::PRESSED_SHADE.map(|k| crate::widgets::shade(fill, k));
+                for (state, face) in [("active", fill), ("pressed top", pressed[0]), ("pressed bottom", pressed[1])] {
+                    let ratio = contrast(face, t.mode_on_text);
+                    assert!(ratio >= 4.5, "{name}: {a:?} {state} label contrast {ratio:.2} is below 4.5");
+                }
+                for b in &modes[i + 1..] {
+                    assert_ne!(fill, t.edit_mode_on(*b), "{name}: {a:?} and {b:?} share an active colour");
+                }
             }
         }
     }
