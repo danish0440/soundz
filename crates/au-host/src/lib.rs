@@ -9,7 +9,7 @@
 //! values are the Audio Unit's own (plain) values, ranges and units, so no mapping is needed.
 //! Boolean parameters become toggles, indexed ones starting at 0 become choices.
 //!
-//! Like `soundz-vst3-host`, this is an isolated `unsafe` crate (craftrules never-crash):
+//! Like `soundz-vst3-host`, this is an isolated `unsafe` crate:
 //! `unsafe` is denied crate-wide and allowed only in the private `ffi` module (hand-written
 //! AudioToolbox / CoreFoundation declarations). The public API is safe, returns
 //! `Result`/`Option` and never panics. Limits of in-process hosting: an Audio Unit that itself
@@ -192,7 +192,7 @@ pub enum AuError {
 
 #[cfg(target_os = "macos")]
 mod api {
-    use super::*;
+    use super::{AuDescriptor, AuError, Plugin, PluginInfo, registry};
 
     pub fn scan() -> Vec<AuDescriptor> {
         registry::scan()
@@ -210,7 +210,7 @@ mod api {
 
 #[cfg(not(target_os = "macos"))]
 mod api {
-    use super::*;
+    use super::{AuDescriptor, AuError, Plugin, PluginInfo};
 
     pub fn scan() -> Vec<AuDescriptor> {
         Vec::new()
@@ -256,6 +256,21 @@ pub fn create(id: &str) -> Option<Box<dyn Plugin>> {
         Ok(p) => Some(p),
         Err(e) => {
             log::warn!("{e}");
+            None
+        }
+    }
+}
+
+/// The value of a metadata lookup's instantiation. A missing Audio Unit (`NotFound`, e.g. a
+/// session that references an uninstalled plug-in) is an expected state that the UI looks up
+/// every frame, so it gives `None` quietly; any other failure is logged with its cause.
+#[cfg(any(target_os = "macos", test))]
+fn metadata_or_warn<T>(id: &str, made: Result<T, AuError>) -> Option<T> {
+    match made {
+        Ok(v) => Some(v),
+        Err(AuError::NotFound(_)) => None,
+        Err(e) => {
+            log::warn!("{id}: cannot read plugin info ({e})");
             None
         }
     }
@@ -344,6 +359,52 @@ mod tests {
         assert!(create("vst3:0123456789ABCDEF0123456789ABCDEF").is_none());
         assert!(plugin_info("reverb").is_none());
         assert!(plugin_info("au:aufx").is_none());
+    }
+
+    /// Records the warnings logged on the current thread (other tests log in parallel).
+    struct Capture;
+
+    thread_local! {
+        static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    impl log::Log for Capture {
+        fn enabled(&self, m: &log::Metadata) -> bool {
+            m.level() <= log::Level::Warn
+        }
+        fn log(&self, r: &log::Record) {
+            if self.enabled(r.metadata()) {
+                WARNINGS.with(|w| w.borrow_mut().push(r.args().to_string()));
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    fn warnings_of<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        static CAPTURE: Capture = Capture;
+        if log::set_logger(&CAPTURE).is_ok() {
+            log::set_max_level(log::LevelFilter::Warn);
+        }
+        WARNINGS.with(|w| w.borrow_mut().clear());
+        let out = f();
+        (out, WARNINGS.with(|w| w.borrow_mut().drain(..).collect()))
+    }
+
+    #[test]
+    fn missing_units_read_no_metadata_quietly_but_failures_warn() {
+        let id = "au:aufx:zzzz:zzzz";
+        for _ in 0..3 {
+            let (info, warned) = warnings_of(|| metadata_or_warn::<()>(id, Err(AuError::NotFound(id.into()))));
+            assert!(info.is_none());
+            assert!(warned.is_empty(), "{warned:?}");
+        }
+        let failure = AuError::Instantiate(id.into(), "status -10875".into());
+        let (info, warned) = warnings_of(|| metadata_or_warn::<()>(id, Err(failure.clone())));
+        assert!(info.is_none());
+        assert!(warned.len() == 1 && warned.iter().all(|w| w.contains(id) && w.contains(&failure.to_string())), "{warned:?}");
+        let (info, warned) = warnings_of(|| metadata_or_warn(id, Ok(7)));
+        assert_eq!(info, Some(7));
+        assert!(warned.is_empty(), "{warned:?}");
     }
 
     #[test]
