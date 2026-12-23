@@ -1,20 +1,30 @@
 //! File menu commands.
+use super::{
+    CommandSpec, always, bad, bool_or, clip_ids_param, has_selection, has_tracks, i64_or, position_param, range_param, str_param, track_param,
+    tracks_param, tracks_required,
+};
 
-use super::*;
-use crate::cmd;
-use serde_json::json;
-use soundz_model::{Session, TrackKind};
+use crate::io::ImportTo;
+use crate::{Engine, EngineError, Result, cmd};
+use serde_json::{Value, json};
+use soundz_model::{Session, TrackId, TrackKind};
 use soundz_time::SampleRate;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo}", always, new_session),
+        cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo|<path of a saved template> (a template keeps its tracks, routing and settings, but no clips, at its own sample rate: a different `sample_rate` is refused; it keeps its own bit depth unless `bit_depth` is given)}", always, new_session),
         cmd!(noundo "session.open", "Open Session...", ["File"], Some("Cmd+O"), "{path}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.open", "`path` required"))?.to_string();
             let missing = crate::io::open_session(e, &path)?;
             Ok(json!({"name": e.session().name, "tracks": e.session().tracks.len(), "missing": missing}))
         }),
-        cmd!(noundo "session.close", "Close Session", ["File"], Some("Cmd+Shift+W"), "{}", always, |e, _| { e.replace_session(Session::default()); e.path = None; Ok(json!({})) }),
+        cmd!(noundo "session.close", "Close Session", ["File"], Some("Cmd+Shift+W"), "{}", always, |e, _| {
+            let mut s = Session::default();
+            crate::new_session_view(&mut s);
+            e.replace_session(s);
+            e.path = None;
+            Ok(json!({}))
+        }),
         cmd!(noundo "session.save", "Save Session", ["File"], Some("Cmd+S"), "{path?, replace?: false}", always, |e, p| {
             let path = str_param(p, "path").map(str::to_string).or_else(|| e.path.clone()).ok_or_else(|| bad("session.save", "no path yet: pass `path` (Save As)"))?;
             refuse_replacing(e, "session.save", &crate::io::session_file(&path), p)?;
@@ -38,10 +48,10 @@ pub fn specs() -> Vec<CommandSpec> {
             let file = crate::io::session_file(&path);
             refuse_replacing(e, "session.save_template", &file, p)?;
             let mut s = e.session().clone();
-            for t in &mut s.tracks { for pl in &mut t.playlists { pl.clips.clear() } }
-            s.sources.clear();
-            s.videos.clear();
+            strip_to_template(&mut s);
             let text = s.to_json().map_err(|err| EngineError::Io(err.to_string()))?;
+            // A template too large to open is not saved (#892).
+            crate::io::session_size(file.display(), text.len() as u64, true)?;
             if cfg!(target_arch = "wasm32") {
                 crate::io::write_file(&file.to_string_lossy(), text.as_bytes())?;
             } else {
@@ -59,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Audio...",
             ["File", "Import"],
             Some("Cmd+Shift+I"),
-            "{path | paths: [..], track?: target track, at?: position, new_tracks?: true (default; false uses `track` or the selected audio track)}",
+            "{path | paths: [..], track?: target track, at?: position, new_tracks?: true (default; false uses `track` or the selected audio track), link?: false (true plays the file from where it is instead of copying it into the session), media_folder?: one of the Media Folders (copies the audio there as a new recording, and plays it from there)}",
             always,
             import_audio
         ),
@@ -68,7 +78,21 @@ pub fn specs() -> Vec<CommandSpec> {
             let at = position_param(e, "file.import_midi", p, "at")?.unwrap_or(0);
             let bytes = crate::io::read_file(&path)?;
             let tracks = crate::io::import_midi_bytes(e, &bytes, at, bool_or(p, "tempo_map", true))?;
-            Ok(json!({"tracks": tracks}))
+            let sysex_packets: usize = tracks
+                .iter()
+                .filter_map(|id| e.session().track(*id))
+                .flat_map(|t| t.clips())
+                .map(|c| match &c.content {
+                    soundz_model::ClipContent::Midi { sequence } => sequence.sysex.len(),
+                    _ => 0,
+                })
+                .sum();
+            let mut result = json!({"tracks": tracks});
+            if sysex_packets > 0 {
+                result["sysex_packets"] = json!(sysex_packets);
+                result["warnings"] = json!(["SysEx packets are retained for session saves and MIDI export; SysEx playback is not supported."]);
+            }
+            Ok(result)
         }),
         cmd!(
             "file.import_video",
@@ -84,23 +108,26 @@ pub fn specs() -> Vec<CommandSpec> {
                 crate::io::import_video_bytes(e, &path, bytes, at)
             }
         ),
-        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, source?: main|bus name, normalize?: false, dither?: true, fold_down?: stereo}", always, bounce),
-        cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, fold_down?: stereo}", has_tracks, |e, p| {
+        cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, sample_rate?: integer Hz (8000..768000; default session rate), start?, end?, source?: main|bus name, normalize?: false (peak to -0.1 dBFS), target_lufs?: integrated loudness to normalize to (-70..0), true_peak_ceiling_db?: -1 (with target_lufs, -30..0; the gain is lowered to keep the true peak under it), dither?: true, fold_down?: stereo} → lufs and true_peak_db as written; with target_lufs also gain_db and a warning when the ceiling or silence kept it from the target", always, bounce),
+        cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo}", has_tracks, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.bounce_stems", "`dir` required"))?.to_string();
             let r = range_param(e, "file.bounce_stems", p)?;
             let r = if r.is_empty() { soundz_time::Range::new(0, e.session().content_end().max(1)) } else { r };
-            let format = match str_param(p, "format") {
-                Some("aiff") | Some("aif") => soundz_audio_io::FileFormat::Aiff,
-                Some("flac") => soundz_audio_io::FileFormat::Flac,
-                _ => soundz_audio_io::FileFormat::Wav,
+            let format_name = match p.get("format") {
+                None => "wav",
+                Some(value) => value.as_str().ok_or_else(|| bad("file.bounce_stems", "`format` must be a string"))?,
             };
+            let format = craft_audio::encode_format_for(format_name).ok_or_else(|| {
+                let supported = craft_audio::ENCODE_EXTENSIONS.join(", ");
+                bad("file.bounce_stems", format!("cannot write `{format_name}` files (supported: {supported})"))
+            })?;
             let bit_depth = match p.get("bit_depth").map(|b| b.to_string().trim_matches('"').to_string()).as_deref() {
-                Some("16") => soundz_audio_io::BitDepth::Int16,
-                Some("32") | Some("32f") => soundz_audio_io::BitDepth::Float32,
-                _ => soundz_audio_io::BitDepth::Int24,
+                Some("16") => craft_audio::BitDepth::Int16,
+                Some("32") | Some("32f") => craft_audio::BitDepth::Float32,
+                _ => craft_audio::BitDepth::Int24,
             };
             let fold = fold_down_param(p, "file.bounce_stems")?;
-            let files = crate::io::bounce_stems_with(e, &dir, r, &soundz_audio_io::EncodeOptions { format, bit_depth, dither: true, bwf: None }, fold)?;
+            let files = crate::io::bounce_stems_with(e, &dir, r, &craft_audio::EncodeOptions::new(format).with_bit_depth(bit_depth).with_dither(bool_or(p, "dither", true)), fold)?;
             Ok(json!({"files": files}))
         }),
         cmd!(noundo "file.export_midi", "MIDI...", ["File", "Export"], None, "{path, tracks?}", always, |e, p| {
@@ -110,9 +137,10 @@ pub fn specs() -> Vec<CommandSpec> {
             crate::io::write_file(&path, &bytes)?;
             Ok(json!({"path": path, "bytes": bytes.len()}))
         }),
-        cmd!(noundo "file.export_session_text", "Session Info as Text...", ["File", "Export"], None, "{path?}", always, |e, p| {
+        cmd!(noundo "file.export_session_text", "Session Info as Text...", ["File", "Export"], None, "{path?, replace?: false}", always, |e, p| {
             let text = crate::inspect::session_text(e);
             if let Some(path) = str_param(p, "path") {
+                refuse_replacing(e, "file.export_session_text", std::path::Path::new(path), p)?;
                 crate::io::write_file(path, text.as_bytes())?;
             }
             Ok(json!({"text": text}))
@@ -136,14 +164,15 @@ pub fn specs() -> Vec<CommandSpec> {
             let keep = tracks_required(e, "file.export_selected_tracks_as_session", p)?;
             let mut s = e.session().clone();
             s.tracks.retain(|t| keep.contains(&t.id) || t.kind == soundz_model::TrackKind::Master);
+            s.markers.retain(|m| m.track.is_none_or(|t| s.tracks.iter().any(|kept| kept.id == t)));
             let mut tmp = crate::Engine::new(s);
             crate::io::save_session(&mut tmp, &path)?;
             Ok(json!({"path": path}))
         }),
-        cmd!(noundo "file.export_sibelius", "Sibelius...", ["File", "Export"], None, "{path, tracks?} — MIDI tracks as MusicXML (.musicxml)", always, |e, p| {
+        cmd!(noundo "file.export_sibelius", "MusicXML...", ["File", "Export"], None, "{path, tracks?} — MIDI tracks as MusicXML (.musicxml)", always, |e, p| {
             write_score(e, p, "file.export_sibelius", false)
         }),
-        cmd!(noundo "file.send_to_sibelius", "Sibelius", ["File", "Send To..."], None, "{path?, tracks?} — writes MusicXML for a notation program (to the temp folder when no `path`)", always, |e, p| {
+        cmd!(noundo "file.send_to_sibelius", "MusicXML", ["File", "Send To..."], None, "{path?, tracks?} — writes MusicXML for a notation program (to the temp folder when no `path`)", always, |e, p| {
             write_score(e, p, "file.send_to_sibelius", false)
         }),
         cmd!(noundo "file.print_score", "Print Score...", ["File"], Some("Cmd+P"), "{path?, tracks?} — engraves the MIDI tracks as a printable SVG page", always, |e, p| {
@@ -192,6 +221,19 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"clips": placed.iter().map(|c| c.0).collect::<Vec<_>>()}))
         }),
         cmd!(query "file.get_info", "Get Info...", ["File"], None, "{}", always, |e, _| Ok(crate::inspect::session(e, false))),
+        #[cfg(any(unix, windows))]
+        cmd!(noundo "media.configure", "Media Catalog Settings", [], None, "{enabled, folders: [full path, ..], preferred?: one of the folders, record_to?: one of the folders} (this computer's Media Folders)", always, configure_media),
+        #[cfg(any(unix, windows))]
+        cmd!(noundo "media.refresh", "Scan Media Folders", [], None, "{} — list the recordings in the Media Folders and bring online those the session is missing", always, |e, _| {
+            let found = match e.take_refresh() {
+                Some(found) => found,
+                None => crate::managed::Refresh::new(e)?.run(|| false)?,
+            };
+            let online = found.apply(e);
+            Ok(found.report(&online))
+        }),
+        #[cfg(any(unix, windows))]
+        cmd!(query "media.sources", "Source Locations", [], None, "{} — where each audio file of the session is, or why it is offline", always, source_locations),
         cmd!(noundo "app.quit", "Quit", [], Some("Cmd+Q"), "{}", always, |_, _| Ok(json!({"quit": true}))),
     ]
 }
@@ -210,18 +252,148 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
     let name = str_param(p, "name").unwrap_or("Untitled").to_string();
     let sr =
         SampleRate::new(i64_or(p, "sample_rate", 48_000).clamp(0, i64::from(u32::MAX)) as u32).map_err(|err| bad("session.new", err.to_string()))?;
-    let mut s = if str_param(p, "template") == Some("demo") { crate::demo::demo_session() } else { Session::new(name.clone(), sr) };
+    let bit_depth = match p.get("bit_depth").map(Value::to_string).as_deref().map(|depth| depth.trim_matches('"')) {
+        None => None,
+        Some("16") => Some(soundz_model::BitDepthSetting::Int16),
+        Some("24") => Some(soundz_model::BitDepthSetting::Int24),
+        Some("32" | "32f") => Some(soundz_model::BitDepthSetting::Float32),
+        Some(_) => return Err(bad("session.new", "bit_depth must be 16, 24, 32, or \"32f\"")),
+    };
+    let mut s = match str_param(p, "template").map(str::trim) {
+        None | Some("" | "blank") => {
+            let mut s = Session::new(name.clone(), sr);
+            crate::new_session_view(&mut s);
+            s
+        }
+        Some("demo") => {
+            let mut s = crate::demo::demo_session();
+            crate::new_session_view(&mut s);
+            s
+        }
+        Some(path) => template_session(path, requested_rate(p)?)?,
+    };
     s.name = name;
-    if let Some(b) = p.get("bit_depth") {
-        s.bit_depth = match b.to_string().trim_matches('"') {
-            "16" => soundz_model::BitDepthSetting::Int16,
-            "32" | "32f" => soundz_model::BitDepthSetting::Float32,
-            _ => soundz_model::BitDepthSetting::Int24,
-        };
+    if let Some(bit_depth) = bit_depth {
+        s.bit_depth = bit_depth;
     }
     e.replace_session(s);
     e.path = None;
     Ok(json!({"name": e.session().name, "sample_rate": e.session().sample_rate.hz()}))
+}
+
+/// The sample rate `p` asks for, or `None` when it names none. Only a whole number of Hz is a
+/// rate: any other value is refused rather than rounded or defaulted, so a template is never
+/// measured against a rate the caller didn't give.
+fn requested_rate(p: &Value) -> Result<Option<SampleRate>> {
+    let refused = |v: &Value| bad("session.new", format!("`sample_rate` must be a whole number of Hz, not {v}"));
+    let hz = match p.get("sample_rate") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v @ Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0 && *f <= f64::from(u32::MAX)).map(|f| f as u64))
+            .and_then(|hz| u32::try_from(hz).ok())
+            .ok_or_else(|| refused(v))?,
+        Some(v) => return Err(refused(v)),
+    };
+    SampleRate::new(hz).map(Some).map_err(|err| bad("session.new", err.to_string()))
+}
+
+/// What a template keeps of `s`: its tracks, routing and settings, without clips or media, or
+/// anything kept for a clip or file (MIDI performances, Auto Rename schemes, the selection of them,
+/// the sample a Sampler plays, the impulse response an IR Reverb plays).
+fn strip_to_template(s: &mut Session) {
+    for t in &mut s.tracks {
+        for pl in &mut t.playlists {
+            pl.clips.clear()
+        }
+        // What a plugin plays names a source, and the sources go.
+        for plugin in crate::track_plugins_mut(t) {
+            plugin.sample = None;
+        }
+    }
+    s.sources.clear();
+    s.videos.clear();
+    s.room_tone = None;
+    s.midi_originals.clear();
+    s.auto_names.clear();
+    s.edit.selected_clips.clear();
+    s.edit.selected_sources.clear();
+}
+
+/// The session the template file at `path` starts, read with the checks and size limit any
+/// session has. It has no clips, media or folder, whatever the file holds. Markers, automation
+/// and the tempo map are kept in samples, so the template's own rate is kept: a different
+/// `rate` is refused rather than moving them.
+fn template_session(path: &str, rate: Option<SampleRate>) -> Result<Session> {
+    let refused = |why: String| bad("session.new", format!("cannot use the template: {why}"));
+    let text = crate::io::read_session_text(path).map_err(|err| refused(err.to_string()))?;
+    let mut s = Session::from_json(&text).map_err(|err| refused(format!("{path}: {err}")))?;
+    if let Some(rate) = rate
+        && rate != s.sample_rate
+    {
+        return Err(refused(format!(
+            "{path} is at {} Hz, not {} Hz: leave out `sample_rate` to use the template's rate",
+            s.sample_rate.hz(),
+            rate.hz()
+        )));
+    }
+    strip_to_template(&mut s);
+    s.folder = None;
+    Ok(s)
+}
+
+#[cfg(any(unix, windows))]
+fn configure_media(e: &mut Engine, params: &Value) -> Result<Value> {
+    let settings: crate::managed::Settings = serde_json::from_value(params.clone()).map_err(|err| bad("media.configure", err.to_string()))?;
+    settings.validate()?;
+    e.media_catalog = settings;
+    Ok(json!(&e.media_catalog))
+}
+
+#[cfg(any(unix, windows))]
+fn source_locations(e: &mut Engine, _: &Value) -> Result<Value> {
+    let s = e.session();
+    let row = |src: &soundz_model::Source| {
+        let location = src.reference.location.as_ref();
+        json!({
+            "source": src.id,
+            "name": src.name,
+            "identity": src.media_identity,
+            "linked": crate::io::linked(src),
+            "saved_path": src.path,
+            "active_path": location.and_then(|r| r.as_ref().ok()),
+            "offline_reason": location.and_then(|r| r.as_ref().err()),
+            "loaded": s.pool.contains(src.id),
+        })
+    };
+    Ok(Value::Array(s.sources.iter().map(row).collect()))
+}
+
+/// The audio of `path`, read for `to`.
+fn decode_for(e: &Engine, path: &str, to: ImportTo<'_>) -> Result<crate::io::DecodedImport> {
+    let rate = e.session().sample_rate.hz();
+    match to {
+        // A file too long to hold in memory is converted into the saved session's folder; a
+        // session never saved has none here, so such a file is refused as before.
+        ImportTo::Session => crate::io::decode_import_into(path, rate, crate::io::LargeImport::for_session(e, None).as_ref()),
+        #[cfg(any(unix, windows))]
+        ImportTo::Link => crate::io::decode_link(path, rate, &e.media_catalog),
+        #[cfg(any(unix, windows))]
+        ImportTo::MediaFolder(folder) => crate::io::decode_into(path, rate, &e.media_catalog, folder),
+        #[cfg(not(any(unix, windows)))]
+        _ => Err(bad("file.import_audio", "the browser has no files to link")),
+    }
+}
+
+/// What `file.import_audio` is to do with its files.
+fn import_to(p: &Value) -> Result<ImportTo<'_>> {
+    match (bool_or(p, "link", false), p.get("media_folder").filter(|f| !f.is_null())) {
+        (false, None) => Ok(ImportTo::Session),
+        (true, None) => Ok(ImportTo::Link),
+        (false, Some(Value::String(folder))) => Ok(ImportTo::MediaFolder(std::path::Path::new(folder))),
+        (false, Some(_)) => Err(bad("file.import_audio", "`media_folder` is the path of a Media Folder")),
+        (true, Some(_)) => Err(bad("file.import_audio", "`link` plays the file from where it is: it can't also go to a `media_folder`")),
+    }
 }
 
 fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -235,13 +407,45 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let at = position_param(e, "file.import_audio", p, "at")?.unwrap_or(0).max(0);
     let target = import_audio_target(e, p)?;
-    let mut out = Vec::new();
-    for path in &paths {
-        let bytes = crate::io::read_file(path)?;
-        let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("Audio").to_string();
-        let r = crate::io::import_audio_bytes(e, &name, &bytes, Some(path.as_str()), target, at)?;
-        out.push(r);
+    let to = import_to(p)?;
+    #[cfg(any(unix, windows))]
+    if let ImportTo::MediaFolder(folder) = to {
+        e.media_catalog.check_destination(folder)?;
     }
+    #[cfg(any(unix, windows))]
+    let mut copies = Vec::new();
+    let mut out = Vec::new();
+    // Files converted on the way are kept only once every file is placed.
+    let mut converted: Vec<crate::io::Placed> = Vec::new();
+    for path in &paths {
+        let file = std::path::Path::new(path);
+        let name = file.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Audio").to_string();
+        // Audio the app decoded on a worker thread (`Engine::offer_import`) is only placed here;
+        // the path is checked the same way either way.
+        crate::file_access::check_read(file).map_err(crate::EngineError::Io)?;
+        let d = match e.take_import(file, to) {
+            Some(d) => d,
+            None => decode_for(e, path, to)?,
+        };
+        if to == ImportTo::Link
+            && let Some(why) = d.link.as_ref().and_then(|l| l.refusal(e.path.as_deref()))
+        {
+            return Err(bad("file.import_audio", format!("a session couldn't open {path} again ({why}): import it instead of linking it")));
+        }
+        #[cfg(any(unix, windows))]
+        let d = {
+            let mut d = d;
+            copies.extend(d.take_copy()?);
+            d
+        };
+        let (r, placed) = crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?;
+        out.push(r);
+        converted.push(placed);
+    }
+    // All of them or none, and only once every clip has its place: an error undoes the clips.
+    #[cfg(any(unix, windows))]
+    craft_media_catalog::PendingWave::publish_batch(copies).map_err(|err| crate::EngineError::Io(err.to_string()))?;
+    converted.into_iter().for_each(crate::io::Placed::keep);
     Ok(json!({"imported": out}))
 }
 
@@ -282,16 +486,91 @@ fn fold_down_param(p: &Value, id: &str) -> Result<bool> {
 
 fn bounce(e: &mut Engine, p: &Value) -> Result<Value> {
     let job = bounce_job(e, p)?;
-    let (path, seconds) = (job.path().to_string_lossy().into_owned(), e.session().sample_rate.seconds(job.range().len()));
+    let path = job.path().to_string_lossy().into_owned();
+    let (sample_rate, frames) = (job.sample_rate(), job.frames());
+    let seconds = frames as f64 / sample_rate.as_f64();
+    let target = loudness_target(p)?;
     let done = job.run()?;
-    Ok(json!({
+    let mut out = json!({
         "path": path,
         "bytes": done.bytes,
         "seconds": seconds,
+        "sample_rate": sample_rate.hz(),
+        "frames": frames,
         "peak_db": done.peak_db,
         "lufs": done.lufs,
         "true_peak_db": done.true_peak_db,
-    }))
+    });
+    if let (Some(t), Some(outcome), Some(o)) = (target, done.loudness, out.as_object_mut()) {
+        o.insert("gain_db".into(), json!(done.gain_db));
+        let warning = match outcome {
+            crate::io::LoudnessOutcome::Reached => None,
+            crate::io::LoudnessOutcome::CeilingHeld if done.lufs <= soundz_dsp::MIN_DB => Some(format!(
+                "the {} dBTP true-peak ceiling lowered the gain until every 400 ms block fell under the -70 LUFS gate, so the file's loudness cannot be measured (target {} LUFS)",
+                t.true_peak_ceiling_db, t.lufs
+            )),
+            crate::io::LoudnessOutcome::CeilingHeld => Some(format!(
+                "the {} dBTP true-peak ceiling held the gain back: {:.1} LUFS, short of the {} LUFS target",
+                t.true_peak_ceiling_db, done.lufs, t.lufs
+            )),
+            crate::io::LoudnessOutcome::Unmeasured => Some(unmeasured("silent, or too short to measure loudness (under 400 ms)", done.gain_db, t)),
+            crate::io::LoudnessOutcome::TooQuiet => {
+                Some(unmeasured("too quiet to measure loudness (every 400 ms block is under the -70 LUFS gate)", done.gain_db, t))
+            }
+            crate::io::LoudnessOutcome::Missed if done.lufs <= soundz_dsp::MIN_DB => Some(format!(
+                "the gain took every 400 ms block under the -70 LUFS gate, so the file's loudness cannot be measured (target {} LUFS)",
+                t.lufs
+            )),
+            crate::io::LoudnessOutcome::CeilingExceeded => Some(format!(
+                "the written true peak, {:.2} dBTP, is over the {} dBTP ceiling: the mix rendered louder than when it was measured (a plugin that does not render the same twice)",
+                done.true_peak_db, t.true_peak_ceiling_db
+            )),
+            crate::io::LoudnessOutcome::Missed => Some(format!(
+                "{:.1} LUFS, not the {} LUFS target: the gain took the quieter parts under the -70 LUFS gate, so they no longer count",
+                done.lufs, t.lufs
+            )),
+        };
+        if let Some(w) = warning {
+            o.insert("warning".into(), json!(w));
+        }
+    }
+    Ok(out)
+}
+
+/// The warning for a bounce whose loudness could not be measured: not normalized, but lowered to the
+/// true-peak ceiling when it was over it.
+fn unmeasured(why: &str, gain_db: f32, t: crate::io::LoudnessTarget) -> String {
+    if gain_db < 0.0 {
+        format!("{why}: not normalized, but lowered {:.1} dB to the {} dBTP true-peak ceiling", -gain_db, t.true_peak_ceiling_db)
+    } else {
+        format!("{why}: written at unity gain")
+    }
+}
+
+/// `target_lufs` and `true_peak_ceiling_db` (default -1 dBTP), when a loudness was asked for.
+fn loudness_target(p: &Value) -> Result<Option<crate::io::LoudnessTarget>> {
+    let num = |k: &str| {
+        p.get(k)
+            .filter(|v| !v.is_null())
+            .map(|v| v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| bad("file.bounce_mix", format!("`{k}` must be a number"))))
+    };
+    let Some(lufs) = num("target_lufs").transpose()? else {
+        if p.get("true_peak_ceiling_db").is_some_and(|v| !v.is_null()) {
+            return Err(bad("file.bounce_mix", "`true_peak_ceiling_db` goes with `target_lufs`"));
+        }
+        return Ok(None);
+    };
+    let ceiling = num("true_peak_ceiling_db").transpose()?.unwrap_or(-1.0);
+    if !(-70.0..=0.0).contains(&lufs) {
+        return Err(bad("file.bounce_mix", "`target_lufs` must be between -70 and 0"));
+    }
+    if !(-30.0..=0.0).contains(&ceiling) {
+        return Err(bad("file.bounce_mix", "`true_peak_ceiling_db` must be between -30 and 0"));
+    }
+    if bool_or(p, "normalize", false) {
+        return Err(bad("file.bounce_mix", "`normalize` (peak) and `target_lufs` (loudness) can't be used together"));
+    }
+    Ok(Some(crate::io::LoudnessTarget { lufs: lufs as f32, true_peak_ceiling_db: ceiling as f32 }))
 }
 
 /// The bounce `file.bounce_mix` runs for `p`, not rendered yet.
@@ -299,21 +578,44 @@ pub fn bounce_job(e: &Engine, p: &Value) -> Result<crate::io::Bounce> {
     let path = str_param(p, "path").ok_or_else(|| bad("file.bounce_mix", "`path` required"))?.to_string();
     let r = range_param(e, "file.bounce_mix", p)?;
     let r = if r.is_empty() { soundz_time::Range::new(0, e.session().content_end().max(1)) } else { r };
-    let ext = std::path::Path::new(&path).extension().and_then(|x| x.to_str()).unwrap_or("wav").to_ascii_lowercase();
+    let ext = std::path::Path::new(&path).extension().and_then(std::ffi::OsStr::to_str).unwrap_or("wav").to_ascii_lowercase();
     let format_name = str_param(p, "format").unwrap_or(ext.as_str());
-    let format = soundz_audio_io::encode_format_for(format_name).ok_or_else(|| {
-        bad("file.bounce_mix", format!("cannot write `{format_name}` files (supported: {})", soundz_audio_io::ENCODE_EXTENSIONS))
+    let format = craft_audio::encode_format_for(format_name).ok_or_else(|| {
+        let supported = craft_audio::ENCODE_EXTENSIONS.join(", ");
+        bad("file.bounce_mix", format!("cannot write `{format_name}` files (supported: {supported})"))
     })?;
     let bit_depth = match p.get("bit_depth").map(|b| b.to_string().trim_matches('"').to_string()).as_deref() {
-        Some("16") => soundz_audio_io::BitDepth::Int16,
-        Some("32") | Some("32f") => soundz_audio_io::BitDepth::Float32,
-        _ => soundz_audio_io::BitDepth::Int24,
+        Some("16") => craft_audio::BitDepth::Int16,
+        Some("32") | Some("32f") => craft_audio::BitDepth::Float32,
+        _ => craft_audio::BitDepth::Int24,
     };
-    let opts = soundz_audio_io::EncodeOptions { format, bit_depth, dither: bool_or(p, "dither", true), bwf: None };
+    let opts = craft_audio::EncodeOptions::new(format).with_bit_depth(bit_depth).with_dither(bool_or(p, "dither", true));
     let normalize = bool_or(p, "normalize", false);
     let fold = fold_down_param(p, "file.bounce_mix")?;
     let bus = bounce_bus(e, p)?;
-    crate::io::Bounce::new(e.session_arc(), std::path::Path::new(&path), r, &opts, bus, normalize, fold)
+    let target = loudness_target(p)?;
+    let job = match p.get("sample_rate") {
+        None => crate::io::Bounce::new(e.session_arc(), std::path::Path::new(&path), r, &opts, bus, normalize, fold)?,
+        Some(value) => {
+            let hz = value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| bad("file.bounce_mix", "`sample_rate` must be an integer number of Hz"))?;
+            let sample_rate = SampleRate::new(hz).map_err(|err| bad("file.bounce_mix", err.to_string()))?;
+            crate::io::Bounce::new_at_rate(
+                e.session_arc(),
+                std::path::Path::new(&path),
+                r,
+                &opts,
+                bus,
+                crate::io::BounceDelivery { sample_rate, normalize, fold_stereo: fold },
+            )?
+        }
+    };
+    Ok(match target {
+        Some(t) => job.with_loudness(t),
+        None => job,
+    })
 }
 
 /// Write the score of the chosen MIDI tracks as MusicXML (or SVG when `svg`).
@@ -324,7 +626,11 @@ fn write_score(e: &mut Engine, p: &Value, id: &str, svg: bool) -> Result<Value> 
         return Err(bad(id, "no MIDI or instrument tracks to notate"));
     }
     let setup = crate::score::ScoreSetup::from_session(e.session());
-    let (text, ext) = if svg { (crate::score::svg(&parts, &setup), "svg") } else { (crate::score::musicxml(&parts, &setup), "musicxml") };
+    let (text, ext) = if svg {
+        (crate::score::svg(&parts, &setup).map_err(|m| bad(id, m))?, "svg")
+    } else {
+        (crate::score::musicxml(&parts, &setup).map_err(|m| bad(id, m))?, "musicxml")
+    };
     let path = match str_param(p, "path") {
         Some(p) => p.to_string(),
         None => std::env::temp_dir().join(format!("{}.{ext}", crate::io::sanitize_name(&setup.title))).to_string_lossy().to_string(),
@@ -335,354 +641,4 @@ fn write_score(e: &mut Engine, p: &Value, id: &str, svg: bool) -> Result<Value> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::Engine;
-    use soundz_audio_io::{AudioBuffer, EncodeOptions};
-    use soundz_model::ChannelFormat;
-
-    fn tone_wav(dir: &std::path::Path, name: &str) -> String {
-        let tone: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.1).sin() * 0.2).collect();
-        let buf = AudioBuffer { sample_rate: 48_000, channels: vec![tone] };
-        let bytes = soundz_audio_io::encode(&buf, &EncodeOptions::default()).unwrap();
-        let path = dir.join(name);
-        std::fs::write(&path, bytes).unwrap();
-        path.to_string_lossy().into_owned()
-    }
-
-    #[test]
-    fn import_audio_honours_new_tracks() {
-        let dir = std::env::temp_dir().join(format!("sc-import-new-tracks-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let wav = tone_wav(&dir, "tone.wav");
-
-        // Default / new_tracks:true: create a new track even when one is selected.
-        let mut e = Engine::default();
-        e.execute("track.new", &json!({"count": 1, "name": "Target", "format": "mono"})).unwrap();
-        let target = e.session().tracks[0].id;
-        e.session_mut().edit.selected_tracks = vec![target];
-        e.execute("file.import_audio", &json!({"path": wav, "new_tracks": true})).unwrap();
-        assert_eq!(e.session().tracks.len(), 2);
-        assert_eq!(e.session().track(target).unwrap().clips().len(), 0);
-        assert_eq!(e.session().tracks[1].clips().len(), 1);
-
-        // new_tracks:false with a selected audio track: import onto it.
-        let mut e = Engine::default();
-        e.execute("track.new", &json!({"count": 1, "name": "Target", "format": "mono"})).unwrap();
-        let target = e.session().tracks[0].id;
-        e.session_mut().edit.selected_tracks = vec![target];
-        e.execute("file.import_audio", &json!({"path": wav, "new_tracks": false})).unwrap();
-        assert_eq!(e.session().tracks.len(), 1);
-        assert_eq!(e.session().track(target).unwrap().clips().len(), 1);
-
-        // new_tracks:false with no selection and no track: clear error.
-        let mut e = Engine::default();
-        let err = e.execute("file.import_audio", &json!({"path": wav, "new_tracks": false})).unwrap_err();
-        assert!(err.to_string().contains("new_tracks: false"), "{err}");
-
-        // Explicit track wins over new_tracks:true.
-        let mut e = Engine::default();
-        e.execute("track.new", &json!({"count": 1, "name": "Target", "format": "mono"})).unwrap();
-        e.execute("file.import_audio", &json!({"path": wav, "track": "Target", "new_tracks": true})).unwrap();
-        assert_eq!(e.session().tracks.len(), 1);
-        assert_eq!(e.session().tracks[0].clips().len(), 1);
-
-        // Omitted new_tracks still creates a track on a blank session.
-        let mut e = Engine::default();
-        e.execute("file.import_audio", &json!({"path": wav})).unwrap();
-        assert_eq!(e.session().tracks.len(), 1);
-        assert_eq!(e.session().tracks[0].kind, TrackKind::Audio);
-        assert_eq!(e.session().tracks[0].format, ChannelFormat::Mono);
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn bounce_refuses_formats_it_cannot_write() {
-        let mut e = Engine::default();
-        let dir = std::env::temp_dir().join(format!("sc-bounce-ext-{}", std::process::id()));
-        assert!(std::fs::create_dir_all(&dir).is_ok());
-        for name in ["mix.mp3", "mix.ogg", "mix.xyz"] {
-            let path = dir.join(name);
-            let err = e.execute("file.bounce_mix", &json!({"path": path.to_string_lossy(), "start": 0, "end": 480})).map(|_| ()).unwrap_err();
-            assert!(err.to_string().contains("supported: wav"), "{name}: {err}");
-            assert!(!path.exists(), "{name} must not be written");
-        }
-        let ok = dir.join("mix.flac");
-        assert!(e.execute("file.bounce_mix", &json!({"path": ok.to_string_lossy(), "start": 0, "end": 480})).is_ok());
-        assert!(std::fs::remove_dir_all(&dir).is_ok());
-    }
-
-    #[test]
-    fn bounce_source_renders_the_named_bus() {
-        let dir = std::env::temp_dir().join(format!("sc-bounce-source-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let wav = tone_wav(&dir, "tone.wav");
-        let mut e = Engine::default();
-        e.execute("file.import_audio", &json!({"path": wav})).unwrap();
-        let stem = e.session_mut().add_bus("Stem", ChannelFormat::Stereo);
-        e.session_mut().add_bus("Empty", ChannelFormat::Stereo);
-        let track = e.session().tracks[0].id;
-        {
-            let tr = e.session_mut().track_mut(track).unwrap();
-            let mut send = soundz_model::SendSlot::new(soundz_model::Route::Bus(stem));
-            send.level_db = -12.0;
-            tr.mixer.sends[0] = Some(send);
-        }
-        let bounce = |e: &mut Engine, name: &str, source: Option<&str>| {
-            let path = dir.join(name);
-            let mut params = json!({"path": path.to_string_lossy(), "start": 0, "end": 4800, "bit_depth": "32f", "dither": false});
-            if let Some(source) = source {
-                params["source"] = json!(source);
-            }
-            let value = e.execute("file.bounce_mix", &params).unwrap();
-            let peak = value.get("peak_db").and_then(serde_json::Value::as_f64).unwrap_or(0.0);
-            (std::fs::read(&path).unwrap(), peak)
-        };
-        let (main_bytes, main_peak) = bounce(&mut e, "main.wav", None);
-        let (named_main, named_peak) = bounce(&mut e, "named-main.wav", Some("main"));
-        let (stem_bytes, stem_peak) = bounce(&mut e, "stem.wav", Some("STEM"));
-        let (empty_bytes, empty_peak) = bounce(&mut e, "empty.wav", Some("Empty"));
-        assert_eq!(main_bytes, named_main);
-        assert!((main_peak - named_peak).abs() < 1e-4, "{main_peak} vs {named_peak}");
-        assert!(main_peak > -20.0, "{main_peak}");
-        assert_ne!(stem_bytes, main_bytes);
-        assert!(main_peak - stem_peak > 6.0 && main_peak - stem_peak < 18.0, "main {main_peak} stem {stem_peak}");
-        assert_ne!(empty_bytes, main_bytes);
-        assert!(empty_peak < -100.0, "{empty_peak}");
-        let missing = dir.join("missing.wav");
-        let err = e
-            .execute("file.bounce_mix", &json!({"path": missing.to_string_lossy(), "source": "NoSuchBus", "start": 0, "end": 4800, "dither": false}))
-            .unwrap_err();
-        assert!(err.to_string().contains("unknown bus"), "{err}");
-        assert!(!missing.exists());
-        assert!(std::fs::remove_dir_all(&dir).is_ok());
-    }
-
-    fn remove_media(dir: &std::path::Path) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                remove_media(&p);
-            } else if p.extension().is_some_and(|x| x != "scraft") {
-                let _ = std::fs::remove_file(&p);
-            }
-        }
-    }
-
-    #[test]
-    fn session_open_reports_missing_media() {
-        let mut e = crate::demo::demo_engine();
-        let dir = std::env::temp_dir().join(format!("soundz-open-missing-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("Gone.scraft").to_string_lossy().into_owned();
-        e.execute("session.save_as", &json!({"path": path})).unwrap();
-        let mut ok = Engine::default();
-        assert!(ok.execute("session.open", &json!({"path": path})).unwrap()["missing"].as_array().is_some_and(Vec::is_empty));
-        remove_media(&dir);
-        let mut r = Engine::default();
-        let res = r.execute("session.open", &json!({"path": path})).unwrap();
-        assert!(res["missing"].as_array().is_some_and(|m| !m.is_empty()), "{res}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn saving_a_session_without_audio_creates_its_folder() {
-        let dir = std::env::temp_dir().join(format!("soundz-new-folder-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("Song").join("Song.scraft");
-        Engine::default().execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
-        assert!(path.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn tone_engine() -> (Engine, u64) {
-        let mut e = Engine::default();
-        e.execute("track.new", &json!({"count": 1, "name": "Tone", "format": "mono"})).unwrap();
-        let track = e.session().tracks[0].id;
-        let tone: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
-        let buf = AudioBuffer { sample_rate: 48_000, channels: vec![tone] };
-        let src = crate::io::add_source(e.session_mut(), "tone", buf, None, soundz_audio_io::FileFormat::Wav);
-        let id = e.session_mut().new_clip_id();
-        crate::edit::place_clip(e.session_mut(), track, soundz_model::Clip::audio(id, "tone", src, 0, 0, 4_800));
-        e.session_mut().edit.selected_tracks = vec![track];
-        (e, track.0)
-    }
-
-    #[test]
-    fn same_named_clips_export_as_separate_files() {
-        let (mut e, track) = tone_engine();
-        let first = e.session().tracks[0].clips()[0].id;
-        let src = e.session().tracks[0].clips()[0].source().unwrap();
-        let second = e.session_mut().new_clip_id();
-        crate::edit::place_clip(
-            e.session_mut(),
-            soundz_model::TrackId(track),
-            soundz_model::Clip::audio(second, "tone", src, 0, 10_000, 4_800),
-        );
-        for id in [first, second] {
-            e.session_mut().find_clip_mut(id).unwrap().name = "Take".into();
-        }
-        let dir = std::env::temp_dir().join(format!("sc-export-clips-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let n = e.execute("file.export_clips", &json!({"dir": dir.to_string_lossy(), "clips": [first.0, second.0]})).unwrap();
-        assert_eq!(n["written"], 2);
-        let mut wavs: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-        wavs.sort();
-        assert_eq!(wavs, vec!["Take-2.wav".to_string(), "Take.wav".to_string()]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn exports_the_selected_clips_and_refuses_an_empty_selection() {
-        let mut e = crate::demo::demo_engine();
-        let dir = std::env::temp_dir().join(format!("soundz-clips-{}", std::process::id()));
-        let p = json!({"dir": dir.to_string_lossy()});
-        e.execute("edit.select_none", &json!({})).unwrap();
-        assert!(e.execute("file.export_clips", &p).is_err());
-        e.execute("edit.select", &json!({"tracks": ["Kick"], "start": {"seconds": 10.0}, "end": {"seconds": 11.0}})).unwrap();
-        let r = e.execute("file.export_clips", &p).unwrap();
-        let files = std::fs::read_dir(&dir).map_or(0, Iterator::count);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(files >= 1 && r["written"] == files, "{r}, {files} files");
-    }
-
-    fn midi_engine() -> Engine {
-        use soundz_midi::{CtrlEvent, CtrlKind, Note, Sequence};
-        use soundz_model::{ChannelFormat, Clip, TrackKind};
-        let mut s = Session::default();
-        let keys = s.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Keys"));
-        let drums = s.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Drums"));
-        let _audio = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Room"));
-        let mut keys_seq = Sequence::default();
-        keys_seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 480 });
-        keys_seq.ctrls.push(CtrlEvent { tick: 10, channel: 0, kind: CtrlKind::Cc(7), value: 90 });
-        let mut drum_seq = Sequence::default();
-        drum_seq.notes.push(Note { pitch: 36, velocity: 110, release_velocity: 64, channel: 9, start: 0, length: 120 });
-        drum_seq.ctrls.push(CtrlEvent { tick: 20, channel: 9, kind: CtrlKind::Cc(11), value: 40 });
-        let a = s.new_clip_id();
-        let b = s.new_clip_id();
-        crate::edit::place_clip(&mut s, keys, Clip::midi(a, "Keys", 0, 48_000, keys_seq));
-        crate::edit::place_clip(&mut s, drums, Clip::midi(b, "Drums", 0, 48_000, drum_seq));
-        Engine::new(s)
-    }
-
-    fn cc_numbers(bytes: &[u8]) -> Vec<(String, u8, i32)> {
-        let smf = soundz_midi::read_smf(bytes).unwrap();
-        let mut out = Vec::new();
-        for t in &smf.tracks {
-            for c in &t.sequence.ctrls {
-                if let soundz_midi::CtrlKind::Cc(n) = c.kind {
-                    out.push((t.name.clone(), n, c.value));
-                }
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn midi_export_keeps_controllers_and_honours_tracks() {
-        let mut e = midi_engine();
-        let dir = std::env::temp_dir().join(format!("sc-midi-export-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let all = dir.join("all.mid");
-        e.execute("file.export_midi", &json!({"path": all.to_string_lossy()})).unwrap();
-        let ctrls = cc_numbers(&std::fs::read(&all).unwrap());
-        assert!(ctrls.iter().any(|(n, cc, v)| n == "Keys" && *cc == 7 && *v == 90), "{ctrls:?}");
-        assert!(ctrls.iter().any(|(n, cc, v)| n == "Drums" && *cc == 11 && *v == 40), "{ctrls:?}");
-        assert!(ctrls.iter().all(|(n, _, _)| n != "Room"));
-
-        let keys = dir.join("keys.mid");
-        e.execute("file.export_midi", &json!({"path": keys.to_string_lossy(), "tracks": ["Keys"]})).unwrap();
-        let ctrls = cc_numbers(&std::fs::read(&keys).unwrap());
-        assert_eq!(ctrls.len(), 1, "{ctrls:?}");
-        assert_eq!(ctrls[0].0, "Keys");
-
-        let err = e.execute("file.export_midi", &json!({"path": dir.join("nope.mid").to_string_lossy(), "tracks": ["Room"]})).unwrap_err();
-        assert!(err.to_string().contains("none of the requested tracks hold MIDI"), "{err}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn import_surround_creates_a_matching_track() {
-        let channels: Vec<Vec<f32>> = (0..6).map(|ch| vec![0.1 * (ch as f32 + 1.0); 32]).collect();
-        let buf = AudioBuffer { sample_rate: 48_000, channels };
-        let bytes = soundz_audio_io::encode(&buf, &EncodeOptions::default()).unwrap();
-        let mut e = Engine::default();
-        let v = crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, None, 0).unwrap();
-        assert_eq!(v["channels"], 6);
-        assert_eq!(e.session().tracks.len(), 1);
-        assert_eq!(e.session().tracks[0].format, ChannelFormat::Surround51);
-        let src = e.session().sources[0].id;
-        let audio = e.session().pool.get(src).unwrap();
-        assert_eq!(audio.buffer.channels.len(), 6);
-        assert!((audio.buffer.channels[5][0] - 0.6).abs() < 1e-3);
-
-        let mut e = Engine::default();
-        e.execute("track.new", &json!({"name": "Bed", "format": "5.1"})).unwrap();
-        let id = e.session().tracks[0].id;
-        crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, Some(id), 0).unwrap();
-        assert_eq!(e.session().tracks.len(), 1);
-        assert_eq!(e.session().tracks[0].format, ChannelFormat::Surround51);
-        assert_eq!(e.session().tracks[0].clips().len(), 1);
-    }
-
-    #[test]
-    fn repeated_consolidate_keeps_distinct_audio_files() {
-        let (mut e, track) = tone_engine();
-        e.execute("edit.consolidate", &json!({"track": track, "start": 0, "end": 4800})).unwrap();
-        let cid = e.session().tracks[0].clips()[0].id;
-        e.execute("clip.gain", &json!({"clip": cid.0, "db": -24.0})).unwrap();
-        e.execute("edit.consolidate", &json!({"track": track, "start": 0, "end": 4800})).unwrap();
-        let consolidated: Vec<_> = e.session().sources.iter().filter(|s| s.name.contains("consolidated")).map(|s| s.path.clone()).collect();
-        assert_eq!(consolidated.len(), 2, "{consolidated:?}");
-        assert_ne!(consolidated[0], consolidated[1]);
-
-        let dir = std::env::temp_dir().join(format!("sc-consolidate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("Tone.scraft");
-        e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
-        let mut opened = Engine::default();
-        opened.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
-        let files: Vec<_> = opened.session().sources.iter().filter(|s| s.name.contains("consolidated")).map(|s| dir.join(&s.path)).collect();
-        assert_eq!(files.len(), 2, "{:?}", opened.session().sources);
-        let a = std::fs::read(&files[0]).unwrap();
-        let b = std::fs::read(&files[1]).unwrap();
-        assert_ne!(a, b, "the second consolidation replaced the first file");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn save_copy_leaves_the_open_session_alone() {
-        let (mut e, _) = tone_engine();
-        let dir = std::env::temp_dir().join(format!("sc-save-copy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let original = dir.join("Original.scraft");
-        e.execute("session.save_as", &json!({"path": original.to_string_lossy()})).unwrap();
-        e.execute("track.new", &json!({"count": 1, "name": "Extra", "format": "mono"})).unwrap();
-        assert!(e.is_dirty());
-        let copy_dir = dir.join("copy");
-        std::fs::create_dir_all(&copy_dir).unwrap();
-        let copy = copy_dir.join("Copy.scraft");
-        e.execute("session.save_copy", &json!({"path": copy.to_string_lossy()})).unwrap();
-        assert_eq!(e.path.as_deref(), Some(original.to_string_lossy().as_ref()));
-        assert_eq!(e.session().name, "Original");
-        assert!(e.is_dirty());
-        assert_eq!(e.session().tracks.len(), 2);
-
-        let mut from_original = Engine::default();
-        from_original.execute("session.open", &json!({"path": original.to_string_lossy()})).unwrap();
-        assert_eq!(from_original.session().tracks.len(), 1);
-        let mut from_copy = Engine::default();
-        from_copy.execute("session.open", &json!({"path": copy.to_string_lossy()})).unwrap();
-        assert_eq!(from_copy.session().tracks.len(), 2);
-        assert!(from_copy.session().track_by_name("Extra").is_some());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;
