@@ -1,15 +1,71 @@
 //! Media availability checks without decoding files or changing the session.
+use super::{CommandSpec, always};
 
-use super::*;
-use crate::cmd;
-use serde_json::json;
-use soundz_model::ClipContent;
+use crate::{Engine, Result, cmd};
+use serde_json::{Value, json};
+use soundz_model::{ClipContent, TrackKind};
 use std::collections::BTreeMap;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "session.audio_health", "Session Audio Health", [], None, "{}; checks all audio clips, including inactive playlists; no filesystem or signal analysis", always, report),
     ]
+}
+
+struct ClipContext<'a> {
+    track: &'a soundz_model::Track,
+    playlist: &'a soundz_model::Playlist,
+    active: bool,
+    session_sample_rate: u32,
+}
+
+fn check_audio_clip(
+    ctx: &ClipContext<'_>,
+    clip: &soundz_model::Clip,
+    source: soundz_model::SourceId,
+    offset: i64,
+    metadata: Option<&soundz_model::Source>,
+    audio: Option<&soundz_model::SourceAudio>,
+    issues: &mut Vec<Value>,
+) {
+    let mut add = |code: &str, message: &str| {
+        issues.push(json!({"code": code, "message": message, "track": ctx.track.name, "track_id": ctx.track.id.0,
+            "playlist": ctx.playlist.name, "active": ctx.active, "clip": clip.name, "clip_id": clip.id.0,
+            "source_id": source.0, "path": metadata.map(|m| m.path.as_str())}));
+    };
+    if metadata.is_none() {
+        add("missing_source", "Source metadata is missing. Reimport the audio and replace this clip.");
+    }
+    let Some(audio) = audio else {
+        add("unavailable_audio", "Audio is not loaded; this clip will be silent. Restore the media and reopen the session, or reimport it.");
+        return;
+    };
+    if audio.buffer.sample_rate != ctx.session_sample_rate {
+        add("sample_rate_mismatch", "Loaded audio differs from the session sample rate. Reimport it to convert to the session rate.");
+    }
+    let frames = soundz_mix::source_frames(audio);
+    if audio.buffer.channels.is_empty() || frames == 0 {
+        add("empty_audio", "Loaded audio has no playable frames. Reimport a valid audio file.");
+        return;
+    }
+    if soundz_mix::streamed(audio).is_none() && audio.buffer.channels.iter().any(|channel| channel.len() != frames) {
+        add("uneven_channels", "Loaded audio channels have different lengths. Reimport a valid audio file; bounds below use the shortest channel.");
+    }
+    let (channels, width) = (audio.buffer.channels.len(), ctx.track.channels());
+    if ctx.track.kind == TrackKind::Audio && width < channels {
+        let message =
+            format!("The file has {channels} channels, but the track plays {width}. Move the clip to a wider track or change the track's width.");
+        add("channels_not_played", &message);
+    }
+    if !clip.stretch.is_finite() || clip.stretch <= 0.0 || clip.length <= 0 {
+        add("invalid_clip", "Clip length or stretch is invalid. Replace this clip.");
+    }
+    let stretch = if clip.stretch.is_finite() && clip.stretch > 0.0 { clip.stretch } else { 1.0 };
+    // Match the mixer's last requested source sample, including elastic playback.
+    let last = offset as f64 + clip.length.saturating_sub(1).max(0) as f64 / stretch;
+    if offset < 0 || last >= frames as f64 {
+        add("source_bounds", "Clip extends outside the loaded audio; part will be silent. Trim the clip or replace its source.");
+    }
 }
 
 fn report(e: &mut Engine, _: &Value) -> Result<Value> {
@@ -24,65 +80,30 @@ fn report(e: &mut Engine, _: &Value) -> Result<Value> {
     for track in &s.tracks {
         for (index, playlist) in track.playlists.iter().enumerate() {
             let active = index == track.active_playlist;
+            let ctx = ClipContext { track, playlist, active, session_sample_rate: s.sample_rate.hz() };
             for clip in &playlist.clips {
                 let ClipContent::Audio { source, offset } = clip.content else { continue };
                 clips += 1;
                 if active {
                     active_end = active_end.max(clip.end());
                 }
-                let metadata = sources.get(&source);
-                let audio = s.pool.get(source);
-                let mut add = |code: &str, message: &str| {
-                    issues.push(json!({"code": code, "message": message, "track": track.name, "track_id": track.id.0,
-                        "playlist": playlist.name, "active": active, "clip": clip.name, "clip_id": clip.id.0,
-                        "source_id": source.0, "path": metadata.map(|m| m.path.as_str())}));
-                };
-                if metadata.is_none() {
-                    add("missing_source", "Source metadata is missing. Reimport the audio and replace this clip.");
-                }
-                let Some(audio) = audio else {
-                    add(
-                        "unavailable_audio",
-                        "Audio is not loaded; this clip will be silent. Restore the media and reopen the session, or reimport it.",
-                    );
-                    continue;
-                };
-                if audio.buffer.sample_rate != s.sample_rate.hz() {
-                    add("sample_rate_mismatch", "Loaded audio differs from the session sample rate. Reimport it to convert to the session rate.");
-                }
-                if audio.buffer.channels.is_empty() || audio.frames() == 0 {
-                    add("empty_audio", "Loaded audio has no playable frames. Reimport a valid audio file.");
-                    continue;
-                }
-                if audio.buffer.channels.iter().any(|channel| channel.len() != audio.frames()) {
-                    add(
-                        "uneven_channels",
-                        "Loaded audio channels have different lengths. Reimport a valid audio file; bounds below use the shortest channel.",
-                    );
-                }
-                if !clip.stretch.is_finite() || clip.stretch <= 0.0 || clip.length <= 0 {
-                    add("invalid_clip", "Clip length or stretch is invalid. Replace this clip.");
-                }
-                let stretch = if clip.stretch.is_finite() && clip.stretch > 0.0 { clip.stretch } else { 1.0 };
-                // Match the mixer's last requested source sample, including elastic playback.
-                let last = offset as f64 + clip.length.saturating_sub(1).max(0) as f64 / stretch;
-                if offset < 0 || last >= audio.frames() as f64 {
-                    add("source_bounds", "Clip extends outside the loaded audio; part will be silent. Trim the clip or replace its source.");
-                }
+                let metadata = sources.get(&source).copied();
+                let audio = s.pool.get(source).map(|a| a.as_ref());
+                check_audio_clip(&ctx, clip, source, offset, metadata, audio, &mut issues);
             }
         }
     }
     Ok(json!({"audio_clips": clips, "active_audio_end_samples": active_end,
         "active_audio_end_seconds": (s.sample_rate.hz() != 0).then(|| active_end as f64 / f64::from(s.sample_rate.hz())),
         "issue_count": issues.len(), "healthy": issues.is_empty(), "issues": issues,
-        "scope": "All playlists; loaded audio availability and clip bounds only. Does not check files on disk, signal levels, plugins or routing."}))
+        "scope": "All playlists; loaded audio availability, clip bounds and track widths only. Does not check files on disk, signal levels, plugins or routing."}))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use soundz_audio_io::AudioBuffer;
+    use craft_audio::AudioBuffer;
     use soundz_model::{Clip, ClipId, SourceAudio, SourceId};
     use std::sync::Arc;
 
@@ -169,5 +190,30 @@ mod tests {
         let r = check(&mut e);
         assert!(r["active_audio_end_seconds"].is_null());
         assert_eq!(r["issues"][0]["code"], "invalid_sample_rate");
+    }
+
+    /// #3302: such clips stay as they are (a session from before the check opens and plays the same), so the report
+    /// has to name them, on every playlist.
+    #[test]
+    fn names_clips_whose_track_plays_fewer_channels() {
+        use soundz_model::{ChannelFormat, FileFormat, Session, TrackKind};
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("FX"));
+        for (name, channels) in [("Wide", 2), ("Narrow", 1)] {
+            let buf = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 100]; channels] };
+            let src = crate::io::add_source(&mut s, name, buf, None, FileFormat::Wav);
+            let mut take = soundz_model::Playlist::new(name);
+            take.clips.push(Clip::audio(s.new_clip_id(), name, src, 0, 0, 100));
+            s.track_mut(t).unwrap().playlists.push(take);
+        }
+        let mut e = Engine::new(s);
+        assert_eq!(check(&mut e)["healthy"], true, "a mono clip on a stereo track loses nothing");
+        e.execute("track.change_width", &json!({"tracks": [t.0], "format": "mono"})).unwrap();
+        let r = check(&mut e);
+        assert_eq!(r["issue_count"], 1, "{r}");
+        let issue = &r["issues"][0];
+        assert_eq!((&issue["code"], &issue["clip"], &issue["active"]), (&json!("channels_not_played"), &json!("Wide"), &json!(false)));
+        let message = issue["message"].as_str().unwrap();
+        assert!(message.contains("2 channels") && message.contains("plays 1"), "both widths are named: {message}");
     }
 }
