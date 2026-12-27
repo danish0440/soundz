@@ -1,5 +1,16 @@
+ast-grep.yml
+cache-prune.yml
+ci.yml
 freebsd.yml
+house-rules.yml
+nightly-build.yml
+nightly-dispatch.yml
+nightly-sign.yml
+nightly.yml
 nix.yml
+notify-services.yml
 packaging-lint.yml
+platform-tests.yml
 release.yml
+sonarcloud.yml
 windows-arm64.yml
