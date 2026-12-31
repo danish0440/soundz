@@ -1,17 +1,18 @@
 //! View menu commands that change saved view state (zoom, rulers, counters, grid/nudge).
+use super::{CommandSpec, always, bad, bool_or, f32_or, f64_or, i64_or, position_param, str_param};
 
-use super::*;
-use crate::cmd;
-use serde_json::json;
-use soundz_time::{GridValue, NoteValue, TimeFormat};
+use crate::{Engine, Result, cmd};
+use serde_json::{Value, json};
+use soundz_time::{FeetFramesValue, GridScale, GridValue, MAX_POSITION, NoteValue, TimeFormat, TimecodeValue};
 
+/// Returns commands that control saved view, counter, Grid, and Nudge state.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(view "view.zoom_in", "Zoom In", [], Some("Cmd+]"), "{}", always, |e, _| zoom(e, 0.5, None)),
-        cmd!(view "view.zoom_out", "Zoom Out", [], Some("Cmd+["), "{}", always, |e, _| zoom(e, 2.0, None)),
-        cmd!(view "view.zoom_by", "Zoom By", [], None, "{factor: >1 zooms in, x?: px into the timeline to hold (else the insertion point if on screen)}", always, |e, p| {
+        cmd!(view "view.zoom_in", "Zoom In", [], Some("Cmd+]"), "{width_px?: timeline width; the playhead while playing, else the insertion point, goes to its middle, unless (when stopped) a selection that starts left of the view ends there}", always, |e, p| zoom(e, 0.5, None, p)),
+        cmd!(view "view.zoom_out", "Zoom Out", [], Some("Cmd+["), "{width_px?: timeline width; the playhead while playing, else the insertion point, goes to its middle, unless (when stopped) a selection that starts left of the view ends there}", always, |e, p| zoom(e, 2.0, None, p)),
+        cmd!(view "view.zoom_by", "Zoom By", [], None, "{factor: >1 zooms in, x?: px into the timeline to hold (else as view.zoom_in, with width_px?: the playhead while playing, else the insertion point, goes to the middle)}", always, |e, p| {
             let f = p.get("factor").and_then(Value::as_f64).filter(|f| *f > 0.0).ok_or_else(|| bad("view.zoom_by", "factor must be a positive number"))?;
-            zoom(e, 1.0 / f, p.get("x").and_then(Value::as_f64))
+            zoom(e, 1.0 / f, p.get("x").and_then(Value::as_f64), p)
         }),
         cmd!(view "view.zoom_set", "Set Zoom", [], None, "{samples_per_px}", always, |e, p| {
             let v = f64_or(p, "samples_per_px", 1024.0).clamp(MIN_SPP, MAX_SPP);
@@ -58,51 +59,153 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(view "view.waveform_zoom", "Waveform Zoom", [], Some("Cmd+Alt+[ / ]"), "{factor?: 2 | value}", always, |e, p| {
             let z = e.zoom_mut();
             let w = if let Some(v) = p.get("value").and_then(Value::as_f64) { v as f32 } else { z.waveform_zoom * f32_or(p, "factor", 2.0) };
-            z.waveform_zoom = if w.is_finite() { w.clamp(0.25, 64.0) } else { 1.0 };
+            z.waveform_zoom = if w.is_finite() { w.clamp(MIN_WAVEFORM_ZOOM, MAX_WAVEFORM_ZOOM) } else { 1.0 };
             Ok(json!({"waveform_zoom": z.waveform_zoom}))
+        }),
+        cmd!(view "view.midi_zoom", "MIDI Zoom", [], Some("Cmd+Shift+[ / ]"), "{factor?: 2 | value}", always, |e, p| {
+            let cur = f64::from(midi_zoom(&e.session().edit));
+            let next = if let Some(v) = p.get("value").and_then(Value::as_f64) {
+                clamp_midi_zoom(v)
+            } else {
+                let factor = p.get("factor").and_then(Value::as_f64).unwrap_or(2.0);
+                clamp_midi_zoom(cur * factor)
+            };
+            e.view_values_mut().insert(MIDI_ZOOM_KEY.into(), f64::from(next));
+            Ok(json!({"midi_zoom": next}))
         }),
         cmd!(noundo "view.ruler", "Rulers", ["View", "Rulers"], None, "{ruler: bars_beats|min_secs|timecode|feet_frames|samples|tempo|meter|markers|key|chords, visible?: bool}", always, ruler),
         cmd!(noundo "view.main_counter", "Main Counter", ["View", "Main Counter"], None, "{format: bars_beats|min_secs|timecode|feet_frames|samples}", always, |e, p| {
             let f = str_param(p, "format").and_then(TimeFormat::from_id).ok_or_else(|| bad("view.main_counter", "unknown format"))?;
-            e.session_mut().edit.main_counter = f;
+            let edit = &mut e.session_mut().edit;
+            edit.main_counter = f;
+            let scale = grid_scale(f);
+            if edit.grid_follow_main && edit.grid.scale() != scale {
+                edit.grid = GridValue::for_scale(scale);
+            }
+            if edit.grid_follow_main {
+                edit.grid_clips_markers = false;
+            }
+            if edit.nudge_follow_main && edit.nudge.scale() != scale {
+                edit.nudge = GridValue::for_scale(scale);
+            }
             Ok(json!({"format": f}))
         }),
-        cmd!(noundo "view.sub_counter", "Sub Counter", [], None, "{format?: … | null}", always, |e, p| {
-            let f = str_param(p, "format").and_then(TimeFormat::from_id);
-            e.session_mut().edit.sub_counter = f;
-            Ok(json!({"format": f}))
+        cmd!(noundo "view.sub_counter", "Sub Counter", [], None, "{format?: as view.main_counter's | null, visible?: bool} — shows the second counter in `format`; without one, `visible` alone shows or hides it", always, |e, p| {
+            let visible = p.get("visible").and_then(Value::as_bool);
+            let edit = &mut e.session_mut().edit;
+            if visible.is_none() || p.get("format").is_some() {
+                edit.sub_counter = str_param(p, "format").and_then(TimeFormat::from_id);
+            }
+            let visible = visible.unwrap_or(edit.sub_counter.is_some());
+            edit.set_flag(SHOW_SUB_COUNTER, visible);
+            edit.set_flag(HIDE_SUB_COUNTER, !visible);
+            Ok(json!({"format": edit.sub_counter, "visible": shows_sub_counter(edit)}))
         }),
-        cmd!(noundo "view.grid", "Grid Value", [], Some("Shift+=/-"), "{value: '1/16' | '1 bar' | '1/8t' | '1/4.' | {seconds} | {frames} | {samples}, or step: ±n values larger or smaller; lines?: bool}", always, |e, p| {
-            let g = value_or_step(p, e.session().edit.grid).ok_or_else(|| bad("view.grid", "unknown grid value"))?;
+        cmd!(noundo "view.grid", "Grid Value", [], Some("Shift+=/-"), "{value?, step?, format?: bars_beats|min_secs|timecode|feet_frames|samples|clips_markers, follow_main?: bool, lines?: bool}", always, |e, p| {
+            let current = e.session().edit.grid;
+            let requested_scale = str_param(p, "format").and_then(GridScale::from_id);
+            let mut g = requested_grid_value(p, current).ok_or_else(|| bad("view.grid", "unknown grid value or format"))?;
             let lines = p.get("lines").and_then(Value::as_bool);
+            let follow = p.get("follow_main").and_then(Value::as_bool);
+            if follow == Some(true) {
+                let scale = grid_scale(e.session().edit.main_counter);
+                if g.scale() != scale {
+                    g = GridValue::for_scale(scale);
+                }
+            }
             let s = e.session_mut();
             s.edit.grid = g;
+            if p.get("value").is_some() || p.get("step").is_some() {
+                s.edit.grid_clips_markers = false;
+            }
+            if let Some(scale) = requested_scale {
+                s.edit.grid_clips_markers = scale == GridScale::ClipsMarkers;
+            }
+            if follow == Some(true) {
+                s.edit.grid_clips_markers = false;
+            }
+            s.edit.grid_follow_main = follow.unwrap_or(
+                s.edit.grid_follow_main && !s.edit.grid_clips_markers && g.scale() == grid_scale(s.edit.main_counter),
+            );
             if let Some(l) = lines { s.edit.grid_lines = l }
-            Ok(json!({"grid": g.label()}))
+            let format = if s.edit.grid_clips_markers { GridScale::ClipsMarkers } else { g.scale() };
+            Ok(json!({"grid": g.label(), "format": format.id(), "follow_main": s.edit.grid_follow_main}))
         }),
         cmd!(noundo "view.grid_lines", "Show Grid Lines", [], None, "{value?: bool}", always, |e, p| {
             let s = e.session_mut();
             s.edit.grid_lines = p.get("value").and_then(Value::as_bool).unwrap_or(!s.edit.grid_lines);
             Ok(json!({"value": s.edit.grid_lines}))
         }),
-        cmd!(noundo "view.nudge", "Nudge Value", [], Some("Alt+Shift+=/-"), "{value or step: like grid}", always, |e, p| {
-            let g = value_or_step(p, e.session().edit.nudge).ok_or_else(|| bad("view.nudge", "unknown nudge value"))?;
-            e.session_mut().edit.nudge = g;
-            Ok(json!({"nudge": g.label()}))
+        cmd!(noundo "view.nudge", "Nudge Value", [], Some("Alt+Shift+=/-"), "{value?, step?, format?: bars_beats|min_secs|timecode|feet_frames|samples, follow_main?: bool}", always, |e, p| {
+            let current = e.session().edit.nudge;
+            if str_param(p, "format").and_then(GridScale::from_id) == Some(GridScale::ClipsMarkers) {
+                return Err(bad("view.nudge", "Clips/Markers is available only for Grid"));
+            }
+            let mut g = requested_grid_value(p, current).ok_or_else(|| bad("view.nudge", "unknown nudge value or format"))?;
+            let follow = p.get("follow_main").and_then(Value::as_bool);
+            if follow == Some(true) {
+                let scale = grid_scale(e.session().edit.main_counter);
+                if g.scale() != scale {
+                    g = GridValue::for_scale(scale);
+                }
+            }
+            let edit = &mut e.session_mut().edit;
+            edit.nudge = g;
+            edit.nudge_follow_main = follow.unwrap_or(edit.nudge_follow_main && g.scale() == grid_scale(edit.main_counter));
+            Ok(json!({"nudge": g.label(), "format": g.scale().id(), "follow_main": edit.nudge_follow_main}))
         }),
     ]
 }
 
-const MIN_SPP: f64 = 0.25;
-const MAX_SPP: f64 = 1_000_000.0;
+pub(crate) const MIN_SPP: f64 = 0.25;
+pub(crate) const MAX_SPP: f64 = 1_000_000.0;
+pub(crate) const MIN_WAVEFORM_ZOOM: f32 = 0.25;
+pub(crate) const MAX_WAVEFORM_ZOOM: f32 = 64.0;
+/// The flags that show the second counter in the toolbar, where the pointer's position is without it, and put it away.
+const SHOW_SUB_COUNTER: &str = "view.sub_counter";
+const HIDE_SUB_COUNTER: &str = "view.sub_counter_away";
 
-fn zoom(e: &mut Engine, f: f64, x: Option<f64>) -> Result<Value> {
-    let insertion = e.session().edit.selection.start as f64;
+/// Whether the toolbar shows the second counter. A session from before it could be put away has neither flag: it is
+/// shown there when its format was chosen, so when it isn't the one a session starts with.
+pub fn shows_sub_counter(edit: &soundz_model::EditState) -> bool {
+    let chosen = edit.sub_counter != Some(TimeFormat::Samples) && !edit.flag(HIDE_SUB_COUNTER);
+    edit.sub_counter.is_some() && (chosen || edit.flag(SHOW_SUB_COUNTER))
+}
+
+/// Key in [`soundz_model::EditState::values`] for the Edit window's vertical MIDI note zoom.
+pub const MIDI_ZOOM_KEY: &str = "view.midi_zoom";
+pub(crate) const MIN_MIDI_ZOOM: f32 = 0.25;
+pub(crate) const MAX_MIDI_ZOOM: f32 = 16.0;
+
+pub(crate) fn clamp_midi_zoom(v: f64) -> f32 {
+    if v.is_finite() { v.clamp(f64::from(MIN_MIDI_ZOOM), f64::from(MAX_MIDI_ZOOM)) as f32 } else { 1.0 }
+}
+
+/// The Edit window's vertical MIDI note zoom factor (default `1.0`).
+pub fn midi_zoom(edit: &soundz_model::EditState) -> f32 {
+    edit.values.get(MIDI_ZOOM_KEY).copied().map_or(1.0, clamp_midi_zoom)
+}
+/// Pixel column the edit cursor is brought to when zooming and the caller gives no `width_px` (half a 1000 px timeline).
+const CURSOR_PX: f64 = 500.0;
+
+fn zoom(e: &mut Engine, f: f64, x: Option<f64>, p: &Value) -> Result<Value> {
+    let selection = e.session().edit.selection;
+    let playing_pos = if e.transport.playing { Some(e.transport.position) } else { None };
+    let middle = p.get("width_px").and_then(Value::as_f64).filter(|w| w.is_finite() && *w > 0.0).map_or(CURSOR_PX, |w| w / 2.0);
     let z = e.zoom_mut();
     let (old, scroll) = (z.samples_per_px, z.scroll as f64);
     let new = (old * f).clamp(MIN_SPP, MAX_SPP);
-    if let Some(x) = x.or_else(|| Some((insertion - scroll) / old).filter(|x| (0.0..4000.0).contains(x))) {
+    if let Some(x) = x {
         z.scroll = soundz_time::to_samples(scroll + x * (old - new)).clamp(0, MAX_POSITION);
+    } else {
+        // Without a pointer the active playhead or edit cursor is the zoom centre, on screen or off: it goes to the middle of the timeline.
+        // The end of a selection that starts left of the view stays there when Right Arrow has brought it to the
+        // middle (within a sample: scroll is in whole ones). An end left of the view's start is never "in" the view,
+        // however narrow the timeline.
+        let to_end = selection.end.saturating_sub(z.scroll);
+        let end_is_centred = selection.start < z.scroll && to_end > 0 && to_end.abs_diff(soundz_time::to_samples(middle * old)) <= 1;
+        let centre = playing_pos.unwrap_or(if end_is_centred { selection.end } else { selection.start });
+        z.scroll = soundz_time::to_samples(centre as f64 - middle * new).clamp(0, MAX_POSITION);
     }
     z.samples_per_px = new;
     Ok(json!({"samples_per_px": new, "scroll": z.scroll}))
@@ -110,16 +213,8 @@ fn zoom(e: &mut Engine, f: f64, x: Option<f64>) -> Result<Value> {
 
 fn ruler(e: &mut Engine, p: &Value) -> Result<Value> {
     const ALL: [&str; 10] = ["bars_beats", "min_secs", "timecode", "feet_frames", "samples", "tempo", "meter", "markers", "key", "chords"];
-    let r = str_param(p, "ruler").filter(|r| ALL.contains(r)).ok_or_else(|| bad("view.ruler", "unknown ruler"))?.to_string();
-    let s = e.session_mut();
-    let shown = s.edit.rulers.contains(&r);
-    let vis = p.get("visible").and_then(Value::as_bool).unwrap_or(!shown);
-    s.edit.rulers.retain(|x| x != &r);
-    if vis {
-        s.edit.rulers.push(r.clone());
-        s.edit.rulers.sort_by_key(|x| ALL.iter().position(|a| a == x));
-    }
-    Ok(json!({"ruler": r, "visible": vis}))
+    let r = str_param(p, "ruler").filter(|r| ALL.contains(r)).ok_or_else(|| bad("view.ruler", "unknown ruler"))?;
+    super::view_more::toggle_ruler(e, p, r)
 }
 
 /// `value`, or the value `step` places larger (or smaller, when negative) than `current`.
@@ -128,7 +223,33 @@ fn value_or_step(p: &Value, current: GridValue) -> Option<GridValue> {
     Some((0..step.unsigned_abs().min(16)).fold(current, |g, _| g.stepped(step > 0)))
 }
 
-/// Parse grid/nudge values.
+/// Maps a counter format to the corresponding Grid/Nudge scale.
+fn grid_scale(format: TimeFormat) -> GridScale {
+    match format {
+        TimeFormat::BarsBeats => GridScale::BarsBeats,
+        TimeFormat::MinSecs => GridScale::MinSecs,
+        TimeFormat::Timecode => GridScale::Timecode,
+        TimeFormat::FeetFrames => GridScale::FeetFrames,
+        TimeFormat::Samples => GridScale::Samples,
+    }
+}
+
+/// Resolves an explicit value, a step, or a scale change while preserving the current increment.
+fn requested_grid_value(p: &Value, current: GridValue) -> Option<GridValue> {
+    if p.get("value").is_some() || p.get("step").is_some() {
+        return value_or_step(p, current);
+    }
+    let scale = str_param(p, "format").and_then(GridScale::from_id);
+    match scale {
+        Some(GridScale::ClipsMarkers) => Some(current),
+        Some(scale) if current.scale() == scale => Some(current),
+        Some(scale) => Some(GridValue::for_scale(scale)),
+        None if p.get("follow_main").is_some() || p.get("lines").is_some() => Some(current),
+        None => None,
+    }
+}
+
+/// Parse grid/nudge values; legacy `1` and `1/1` mean a bar, while `whole` means four quarter notes.
 pub fn grid_param(p: &Value, key: &str) -> Option<GridValue> {
     let v = p.get(key)?;
     if let Some(sec) = v.get("seconds").and_then(Value::as_f64) {
@@ -137,15 +258,23 @@ pub fn grid_param(p: &Value, key: &str) -> Option<GridValue> {
     if let Some(f) = v.get("frames").and_then(Value::as_i64) {
         return Some(GridValue::Frames(f.clamp(1, 100_000)));
     }
+    if let Some(value) = v.get("timecode").and_then(Value::as_str).and_then(TimecodeValue::from_id) {
+        return Some(GridValue::Timecode(value));
+    }
+    if let Some(value) = v.get("feet_frames").and_then(Value::as_str).and_then(FeetFramesValue::from_id) {
+        return Some(GridValue::FeetFrames(value));
+    }
     if let Some(n) = v.get("samples").and_then(Value::as_i64) {
         return Some(GridValue::Samples(n.clamp(1, i64::from(u32::MAX))));
     }
     let s = v.as_str()?.trim().to_ascii_lowercase();
     let triplet = s.ends_with('t') || s.contains("triplet");
     let dotted = s.ends_with('.') || s.contains("dotted");
-    let core: String = s.chars().take_while(|c| c.is_ascii_digit() || *c == '/' || *c == ' ' || c.is_ascii_alphabetic() && *c != 't').collect();
+    let core = s.replace("triplet", "").replace("dotted", "");
+    let core = core.trim().trim_end_matches(['t', '.']);
     let value = match core.trim() {
-        "1 bar" | "bar" | "1/1" | "1" => NoteValue::Bar,
+        "1" | "1/1" | "1 bar" | "bar" => NoteValue::Bar,
+        "whole" | "whole note" => NoteValue::Whole,
         "1/2" => NoteValue::Half,
         "1/4" => NoteValue::Quarter,
         "1/8" => NoteValue::Eighth,
@@ -160,14 +289,58 @@ pub fn grid_param(p: &Value, key: &str) -> Option<GridValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
+    use soundz_time::Samples;
+    /// Grid values accept compact and word-form musical modifiers plus every absolute scale.
     #[test]
     fn grid_values_parse() {
         assert_eq!(grid_param(&json!({"v": "1/16"}), "v"), Some(GridValue::Note { value: NoteValue::Sixteenth, dotted: false, triplet: false }));
         assert_eq!(grid_param(&json!({"v": "1/8t"}), "v"), Some(GridValue::Note { value: NoteValue::Eighth, dotted: false, triplet: true }));
+        assert_eq!(grid_param(&json!({"v": "1/8 triplet"}), "v"), Some(GridValue::Note { value: NoteValue::Eighth, dotted: false, triplet: true }));
         assert_eq!(grid_param(&json!({"v": "1/4."}), "v"), Some(GridValue::Note { value: NoteValue::Quarter, dotted: true, triplet: false }));
+        for alias in ["1", "1/1"] {
+            assert_eq!(grid_param(&json!({"v": alias}), "v"), Some(GridValue::Note { value: NoteValue::Bar, dotted: false, triplet: false }));
+        }
+        assert_eq!(grid_param(&json!({"v": "whole"}), "v"), Some(GridValue::Note { value: NoteValue::Whole, dotted: false, triplet: false }));
+        assert_eq!(grid_param(&json!({"v": "whole note"}), "v"), Some(GridValue::Note { value: NoteValue::Whole, dotted: false, triplet: false }));
         assert_eq!(grid_param(&json!({"v": {"seconds": 0.5}}), "v"), Some(GridValue::Seconds(0.5)));
+        assert_eq!(grid_param(&json!({"v": {"timecode": "quarter_frame"}}), "v"), Some(GridValue::Timecode(TimecodeValue::QuarterFrame)));
+        assert_eq!(grid_param(&json!({"v": {"feet_frames": "foot"}}), "v"), Some(GridValue::FeetFrames(FeetFramesValue::Foot)));
         assert_eq!(grid_param(&json!({"v": "nonsense"}), "v"), None);
+    }
+
+    /// Explicit values and formats retain Follow Main only when the selected scale still matches.
+    #[test]
+    fn explicit_grid_and_nudge_scales_keep_follow_state_consistent() {
+        for command in ["view.grid", "view.nudge"] {
+            let mut e = Engine::default();
+            e.execute("view.main_counter", &json!({"format": "min_secs"})).unwrap();
+            e.execute(command, &json!({"follow_main": true})).unwrap();
+            let result = e.execute(command, &json!({"value": {"seconds": 0.1}})).unwrap();
+            assert_eq!(result["follow_main"], true);
+            let result = e.execute(command, &json!({"value": {"feet_frames": "foot"}})).unwrap();
+            assert_eq!(result["follow_main"], false);
+            e.execute(command, &json!({"follow_main": true})).unwrap();
+            let result = e.execute(command, &json!({"format": "bars_beats"})).unwrap();
+            assert_eq!(result["follow_main"], false);
+        }
+        let mut e = Engine::default();
+        e.execute("view.grid", &json!({"format": "clips_markers"})).unwrap();
+        assert!(!e.session().edit.grid_follow_main);
+        e.execute("view.grid", &json!({"value": {"samples": 100}})).unwrap();
+        assert!(!e.session().edit.grid_clips_markers);
+        assert_eq!(e.session().edit.grid, GridValue::Samples(100));
+    }
+
+    /// Historical bar aliases retain meter-dependent duration; the explicit whole note remains distinct.
+    #[test]
+    fn legacy_bar_aliases_and_whole_notes_remain_distinct_in_odd_meter() {
+        let mut e = Engine::default();
+        e.session_mut().tempo = soundz_time::TempoMap::new(120.0, 3, 4).unwrap();
+        for (value, expected) in [("1", 72_000), ("1/1", 72_000), ("whole", 96_000)] {
+            e.execute("view.grid", &json!({"value": value, "follow_main": false})).unwrap();
+            let s = e.session();
+            assert_eq!(s.edit.grid.step_samples(0, s.sample_rate, &s.tempo, s.frame_rate), expected);
+        }
     }
 
     fn view(e: &Engine) -> (f64, Samples) {
@@ -183,6 +356,101 @@ mod tests {
         assert_eq!(view(&e), (50.0, 78_000 - 300 * 50));
         e.execute("view.zoom_by", &json!({"factor": 0.5, "x": 300.0})).unwrap();
         assert_eq!(view(&e), (100.0, 48_000));
+    }
+
+    #[test]
+    fn zoom_by_with_width_centres_the_insertion_or_playing_playhead() {
+        let mut e = Engine::default();
+        e.execute("view.zoom_set", &json!({"samples_per_px": 100.0})).unwrap();
+        e.execute("edit.select", &json!({"start": 480_000, "end": 480_000})).unwrap();
+        e.execute("view.zoom_by", &json!({"factor": 2.0, "width_px": 1000.0})).unwrap();
+        let (spp, scroll) = view(&e);
+        assert_eq!(spp, 50.0);
+        assert!(((480_000.0 - scroll as f64) / spp - 500.0).abs() < 1.0);
+        e.execute("view.zoom_by", &json!({"factor": 0.5, "width_px": 1000.0})).unwrap();
+        let (spp, scroll) = view(&e);
+        assert_eq!(spp, 100.0);
+        assert!(((480_000.0 - scroll as f64) / spp - 500.0).abs() < 1.0);
+        e.transport.playing = true;
+        e.transport.position = 960_000;
+        e.execute("view.zoom_by", &json!({"factor": 2.0, "width_px": 1000.0})).unwrap();
+        let (spp, scroll) = view(&e);
+        assert!(((960_000.0 - scroll as f64) / spp - 500.0).abs() < 1.0);
+        e.transport.playing = false;
+        e.execute("edit.select", &json!({"start": 100, "end": 100})).unwrap();
+        e.execute("view.zoom_by", &json!({"factor": 0.5, "width_px": 1000.0})).unwrap();
+        assert_eq!(view(&e).1, 0);
+    }
+
+    #[test]
+    fn zoom_in_and_out_centre_the_playing_playhead_not_the_insertion_point() {
+        for id in ["view.zoom_in", "view.zoom_out"] {
+            let mut e = Engine::default();
+            e.execute("view.zoom_set", &json!({"samples_per_px": 100.0})).unwrap();
+            e.execute("edit.select", &json!({"start": 480_000, "end": 480_000})).unwrap();
+            e.transport.playing = true;
+            e.transport.position = 960_000;
+            e.execute(id, &json!({"width_px": 1000.0})).unwrap();
+            let (spp, scroll) = view(&e);
+            assert!(((960_000.0 - scroll as f64) / spp - 500.0).abs() < 1.0, "{id}: playhead not in the middle");
+        }
+    }
+
+    #[test]
+    fn zoom_in_brings_an_offscreen_edit_cursor_into_view() {
+        let mut e = Engine::default();
+        e.execute("view.zoom_set", &json!({"samples_per_px": 100.0})).unwrap();
+        e.execute("edit.select", &json!({"start": 1_000_000, "end": 1_000_000})).unwrap();
+        e.execute("view.zoom_in", &json!({})).unwrap();
+        let (spp, scroll) = view(&e);
+        let x = (1_000_000.0 - scroll as f64) / spp;
+        assert!((x - CURSOR_PX).abs() < 1.0, "cursor at {x}px");
+    }
+
+    #[test]
+    fn zoom_keys_bring_an_on_screen_edit_cursor_to_the_middle_like_an_off_screen_one() {
+        let width = 1400.0;
+        for start in [300_000, 10_000_000] {
+            for id in ["view.zoom_in", "view.zoom_out"] {
+                let mut e = Engine::default();
+                e.execute("view.zoom_set", &json!({"samples_per_px": 100.0})).unwrap();
+                e.execute("view.scroll", &json!({"to": 200_000})).unwrap();
+                e.execute("edit.select", &json!({"start": start, "end": start})).unwrap();
+                e.execute(id, &json!({"width_px": width})).unwrap();
+                let (spp, scroll) = view(&e);
+                let x = (start as f64 - scroll as f64) / spp;
+                assert!((x - width / 2.0).abs() < 1.0, "{id} from {start}: cursor at {x}px");
+            }
+        }
+    }
+
+    #[test]
+    fn zooming_keeps_the_end_of_a_selection_in_the_middle_once_it_is_there() {
+        let width = 1400.0;
+        let (start, end) = (100_000, 1_000_001);
+        for id in ["view.zoom_in", "view.zoom_out"] {
+            let mut e = Engine::default();
+            e.execute("view.zoom_set", &json!({"samples_per_px": 77.7})).unwrap();
+            e.execute("edit.select", &json!({"start": start, "end": end})).unwrap();
+            e.execute("view.scroll", &json!({"to": end - soundz_time::to_samples(width / 2.0 * 77.7)})).unwrap();
+            for step in 0..3 {
+                e.execute(id, &json!({"width_px": width})).unwrap();
+                let (spp, scroll) = view(&e);
+                let x = (end - scroll) as f64 / spp;
+                assert!((x - width / 2.0).abs() < 1.0, "{id}, step {step}: selection end at {x}px");
+            }
+        }
+    }
+
+    #[test]
+    fn zooming_does_not_centre_a_selection_end_left_of_the_view() {
+        let mut e = Engine::default();
+        e.execute("view.zoom_set", &json!({"samples_per_px": 1.0})).unwrap();
+        e.execute("edit.select", &json!({"start": 10, "end": 5_000})).unwrap();
+        e.execute("view.scroll", &json!({"to": 5_001})).unwrap();
+        // A 1 px timeline: its middle is under a sample, so an end one sample left of the view is "within a sample" of it.
+        e.execute("view.zoom_in", &json!({"width_px": 1.0})).unwrap();
+        assert_eq!(view(&e).1, 10);
     }
 
     #[test]
@@ -221,6 +489,7 @@ mod tests {
         assert_eq!(state(&e), before);
     }
 
+    /// Grid and Nudge steps drive edit movement while preserving their selected increments.
     #[test]
     fn grid_and_nudge_values_step_and_nudges_can_use_the_next_value() {
         let mut e = Engine::default();
@@ -241,5 +510,63 @@ mod tests {
         e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
         assert_eq!(e.session().edit.selection.start, 6_000);
         assert_eq!(e.session().edit.nudge.label(), "1/16 note");
+    }
+
+    /// Grid and Nudge expose independent scale-following state, while Clips/Markers remains Grid-only.
+    #[test]
+    fn grid_and_nudge_choose_scales_follow_the_main_counter_and_keep_clips_markers_grid_only() {
+        let mut e = Engine::default();
+        e.execute("view.grid", &json!({"format": "timecode", "follow_main": false})).unwrap();
+        assert_eq!(e.session().edit.grid, GridValue::Timecode(TimecodeValue::Frame));
+        e.execute("view.grid", &json!({"value": {"timecode": "quarter_frame"}})).unwrap();
+        e.execute("view.grid", &json!({"format": "clips_markers", "follow_main": false})).unwrap();
+        assert_eq!(e.session().edit.grid, GridValue::Timecode(TimecodeValue::QuarterFrame));
+        assert!(e.session().edit.grid_clips_markers);
+        assert!(e.execute("view.nudge", &json!({"format": "clips_markers"})).is_err());
+
+        e.execute("view.grid", &json!({"follow_main": true})).unwrap();
+        e.execute("view.nudge", &json!({"follow_main": true})).unwrap();
+        assert_eq!((e.session().edit.grid, e.session().edit.nudge), (GridValue::Seconds(1.0), GridValue::Seconds(1.0)));
+        assert!(!e.session().edit.grid_clips_markers);
+        e.execute("view.main_counter", &json!({"format": "samples"})).unwrap();
+        assert_eq!((e.session().edit.grid, e.session().edit.nudge), (GridValue::Samples(100), GridValue::Samples(100)));
+        assert!(e.session().edit.grid_follow_main && e.session().edit.nudge_follow_main);
+
+        e.execute("view.grid", &json!({"format": "bars_beats", "follow_main": false})).unwrap();
+        assert_eq!(e.session().edit.grid, GridValue::default());
+        assert!(!e.session().edit.grid_follow_main);
+        e.execute("view.main_counter", &json!({"format": "timecode"})).unwrap();
+        assert_eq!(e.session().edit.grid, GridValue::default());
+        assert_eq!(e.session().edit.nudge, GridValue::Timecode(TimecodeValue::Frame));
+    }
+
+    #[test]
+    fn midi_zoom_steps_resets_clamps_and_skips_undo_and_revision() {
+        let mut e = Engine::default();
+        assert_eq!(midi_zoom(&e.session().edit), 1.0);
+        let state = |e: &Engine| (e.undo_history().len(), e.revision, e.journal.len());
+        let before = state(&e);
+        assert!(!e.is_dirty());
+
+        let r = e.execute("view.midi_zoom", &json!({"factor": 2.0})).unwrap();
+        assert_eq!(r["midi_zoom"].as_f64(), Some(2.0));
+        assert_eq!(midi_zoom(&e.session().edit), 2.0);
+        // Once doc separates from saved on the first edit, subsequent zoom updates mutate in place.
+        let ptr_after_first = std::ptr::from_ref(e.session());
+
+        let r = e.execute("view.midi_zoom", &json!({"factor": 0.5})).unwrap();
+        assert_eq!(r["midi_zoom"].as_f64(), Some(1.0));
+        assert_eq!(midi_zoom(&e.session().edit), 1.0);
+
+        let r = e.execute("view.midi_zoom", &json!({"value": 1e300})).unwrap();
+        assert_eq!(r["midi_zoom"].as_f64(), Some(f64::from(MAX_MIDI_ZOOM)));
+        let r = e.execute("view.midi_zoom", &json!({"value": -1.0})).unwrap();
+        assert_eq!(r["midi_zoom"].as_f64(), Some(f64::from(MIN_MIDI_ZOOM)));
+        let r = e.execute("view.midi_zoom", &json!({"value": 1.0})).unwrap();
+        assert_eq!(r["midi_zoom"].as_f64(), Some(1.0));
+
+        assert_eq!(state(&e), before);
+        assert_eq!(std::ptr::from_ref(e.session()), ptr_after_first, "unique Arc<Session> updated in place");
+        assert!(!e.is_dirty(), "view.midi_zoom must not mark a clean session dirty");
     }
 }
