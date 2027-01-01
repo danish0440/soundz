@@ -5,6 +5,7 @@
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/x-soundz-session">
     <comment>SoundZ session</comment>
+    <comment xml:lang="ru">Сессия SoundZ</comment>
     <sub-class-of type="application/json"/>
     <icon name="com.pintaz.soundz"/>
     <glob pattern="*.scraft"/>
