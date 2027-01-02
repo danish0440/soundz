@@ -1,8 +1,8 @@
 //! Surround mixing: the main output format and the surround panners of tracks and sends.
+use super::{CommandSpec, always, bad, bool_or, f32_or, has_selection, str_param, tracks_required};
 
-use super::*;
-use crate::cmd;
-use serde_json::json;
+use crate::{Engine, Result, cmd};
+use serde_json::{Value, json};
 use soundz_model::{ChannelFormat, Mixer, OutputPath, Route, SEND_SLOTS, Session, SurroundPan, TrackKind};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -24,6 +24,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{track?, slot: 0..9|a..j, x?, y?, z?, divergence?, center?, lfe_db?, clear?: bool}",
             has_selection,
             send_surround_pan
+        ),
+        cmd!(
+            "mix.lfe_lowpass",
+            "Set LFE Low-Pass",
+            [],
+            None,
+            "{hz?: 0 (off) | 20..500} → {hz} — low-passes (24 dB/octave) what surround panners send to the LFE (`lfe_db`), on tracks and sends; a track's own LFE channel is not filtered. Without `hz`, reads the setting",
+            always,
+            lfe_lowpass
         ),
         cmd!(
             "setup.main_format",
@@ -106,13 +115,18 @@ fn send_slot(p: &Value) -> Option<usize> {
 pub fn set_main_format(s: &mut Session, fmt: ChannelFormat) {
     let n = fmt.channels();
     let new_name = format!("Out 1-{n}");
+    // Another output or a bus with the new name keeps the old one: two paths of one name would send
+    // that one's tracks, and an AFL/PFL path on it, to the main mix.
+    let free = !(s.outputs.iter().skip(1).any(|p| p.name.eq_ignore_ascii_case(&new_name))
+        || s.busses.iter().any(|b| b.name.eq_ignore_ascii_case(&new_name)));
     match s.outputs.first_mut() {
         Some(o) => {
             o.format = fmt;
             // Rename the default-style "Out 1-N" path to the new width; custom names stay.
             let default_style = o.name.strip_prefix("Out 1-").is_some_and(|x| x.parse::<usize>().is_ok());
-            if default_style && o.name != new_name {
+            if default_style && o.name != new_name && free {
                 let old = std::mem::replace(&mut o.name, new_name.clone());
+                super::afl_pfl::follow_output(s, &old, Some(&new_name));
                 for t in &mut s.tracks {
                     if t.mixer.output == Route::Hardware(old.clone()) {
                         t.mixer.output = Route::Hardware(new_name.clone());
@@ -130,6 +144,28 @@ pub fn set_main_format(s: &mut Session, fmt: ChannelFormat) {
     }
 }
 
+fn lfe_lowpass(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "mix.lfe_lowpass";
+    if let Some(v) = p.get("hz") {
+        let hz = v.as_f64().filter(|hz| hz.is_finite()).ok_or_else(|| bad(id, "`hz` must be a number"))?;
+        let (low, high) = soundz_mix::LFE_LOWPASS_RANGE;
+        if hz != 0.0 && !(f64::from(low)..=f64::from(high)).contains(&hz) {
+            return Err(bad(id, format!("`hz` must be 0 (off) or from {low} to {high}")));
+        }
+        // Set to what it is already, nothing changes: no step to undo, and Redo stays.
+        if e.session().edit.values.get(soundz_mix::LFE_LOWPASS_KEY).copied().unwrap_or(0.0) == hz {
+            return Ok(json!({"hz": hz}));
+        }
+        let values = &mut e.session_mut().edit.values;
+        if hz == 0.0 {
+            values.remove(soundz_mix::LFE_LOWPASS_KEY);
+        } else {
+            values.insert(soundz_mix::LFE_LOWPASS_KEY.to_string(), hz);
+        }
+    }
+    Ok(json!({"hz": soundz_mix::lfe_lowpass_hz(e.session())}))
+}
+
 fn main_format(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "setup.main_format";
     let name = str_param(p, "format").ok_or_else(|| bad(id, "`format` required"))?;
@@ -137,15 +173,22 @@ fn main_format(e: &mut Engine, p: &Value) -> Result<Value> {
     if !(2..=16).contains(&fmt.channels()) {
         return Err(bad(id, format!("the main output must have 2 to 16 channels (`{}` has {})", fmt.label(), fmt.channels())));
     }
-    let s = e.session_mut();
-    set_main_format(s, fmt);
-    Ok(json!({"format": fmt.label(), "channels": fmt.channels(), "output": s.outputs.first().map(|o| o.name.clone())}))
+    let before = e.session_arc();
+    let mode = soundz_mix::listen_mode(e.session());
+    set_main_format(e.session_mut(), fmt);
+    e.replace_rewidened_states(&before);
+    let mut out = json!({"format": fmt.label(), "channels": fmt.channels(), "output": e.session().outputs.first().map(|o| o.name.clone())});
+    // The main path renamed to the name the AFL/PFL path holds can bring a stored PFL into effect.
+    if super::afl_pfl::history_brings_solos_into_pfl(e.session(), mode) {
+        out["cleared"] = json!(super::afl_pfl::clear_for_pfl(e.session_mut(), mode));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundz_audio_io::AudioBuffer;
+    use craft_audio::AudioBuffer;
     use soundz_model::{Clip, SourceAudio, SourceId};
     use std::sync::Arc;
 
@@ -184,6 +227,7 @@ mod tests {
         assert!(e.session().track(t).unwrap().mixer.surround.is_none());
         // Sends.
         assert!(e.execute("mix.send_surround_pan", &json!({"track": t.0, "slot": "a", "x": 1.0})).is_err(), "empty slot");
+        e.execute("mix.new_bus", &json!({"name": "FX"})).unwrap();
         e.execute("mix.send", &json!({"track": t.0, "slot": 0, "bus": "FX"})).unwrap();
         e.execute("mix.send_surround_pan", &json!({"track": t.0, "slot": "a", "x": 1.0, "y": -1.0})).unwrap();
         let snd = e.session().track(t).unwrap().mixer.sends[0].clone().unwrap();
@@ -210,22 +254,65 @@ mod tests {
         let ps = path.to_string_lossy().to_string();
         e.execute("file.bounce_mix", &json!({"path": ps, "start": 0, "end": 4800, "bit_depth": "32f"})).unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(soundz_audio_io::wav_channel_mask(&bytes), Some(0x63F));
-        let (_, buf) = soundz_audio_io::decode(&bytes, Some("wav")).unwrap();
+        assert_eq!(craft_audio::probe(&bytes, None).unwrap().layout.mask(), Some(0x63F));
+        let (_, buf) = craft_audio::decode(&bytes, Some("wav")).unwrap();
         assert_eq!(buf.channels.len(), 8);
         assert!((buf.channels[2][1000] - 0.25).abs() < 1e-5, "front centre lands on C");
         // ITU stereo fold-down.
-        e.execute("file.bounce_mix", &json!({"path": ps, "start": 0, "end": 4800, "bit_depth": "32f", "fold_down": "stereo"})).unwrap();
-        let (_, buf) = soundz_audio_io::decode(&std::fs::read(&path).unwrap(), Some("wav")).unwrap();
+        let folded = dir.join("folded.wav");
+        e.execute("file.bounce_mix", &json!({"path": folded, "start": 0, "end": 4800, "bit_depth": "32f", "fold_down": "stereo"})).unwrap();
+        let (_, buf) = craft_audio::decode(&std::fs::read(&folded).unwrap(), Some("wav")).unwrap();
         assert_eq!(buf.channels.len(), 2);
         assert!((buf.channels[0][1000] - 0.25 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-4);
-        assert!(e.execute("file.bounce_mix", &json!({"path": ps, "fold_down": "quad"})).is_err());
+        let invalid = dir.join("invalid.wav");
+        let error = e.execute("file.bounce_mix", &json!({"path": invalid, "fold_down": "quad"})).unwrap_err();
+        assert!(error.to_string().contains("fold_down"), "{error}");
+        assert!(!invalid.exists());
         // Stems follow the main format too.
         let sdir = dir.join("stems");
         let r = e.execute("file.bounce_stems", &json!({"dir": sdir.to_string_lossy(), "start": 0, "end": 4800})).unwrap();
         let f = r["files"][0].as_str().unwrap().to_string();
-        let (_, buf) = soundz_audio_io::decode(&std::fs::read(&f).unwrap(), Some("wav")).unwrap();
+        let (_, buf) = craft_audio::decode(&std::fs::read(&f).unwrap(), Some("wav")).unwrap();
         assert_eq!(buf.channels.len(), 8);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod lfe_lowpass_tests {
+    use crate::Engine;
+    use serde_json::json;
+
+    /// Issue #1311: the LFE low-pass is a session setting, off until it is set, undone like any edit.
+    #[test]
+    fn the_lfe_low_pass_is_set_read_and_undone() {
+        let mut e = Engine::default();
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({})).unwrap(), json!({"hz": 0.0}));
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 120})).unwrap(), json!({"hz": 120.0}));
+        assert_eq!(soundz_mix::lfe_lowpass_hz(e.session()), 120.0);
+        for bad in [json!({"hz": 5}), json!({"hz": 2000}), json!({"hz": "low"})] {
+            assert!(e.execute("mix.lfe_lowpass", &bad).is_err(), "{bad}");
+        }
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({})).unwrap(), json!({"hz": 120.0}), "a refused value changes nothing");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(soundz_mix::lfe_lowpass_hz(e.session()), 0.0);
+        e.execute("mix.lfe_lowpass", &json!({"hz": 80})).unwrap();
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 0})).unwrap(), json!({"hz": 0.0}));
+        assert!(!e.session().edit.values.contains_key(soundz_mix::LFE_LOWPASS_KEY), "off leaves nothing in the session file");
+    }
+
+    /// Set to what it is already, the low-pass changes nothing: no step is added, and what was
+    /// undone can still be redone.
+    #[test]
+    fn setting_the_lfe_low_pass_to_what_it_is_keeps_redo() {
+        let mut e = Engine::default();
+        e.execute("mix.lfe_lowpass", &json!({"hz": 120})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 0})).unwrap(), json!({"hz": 0.0}), "off already");
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(soundz_mix::lfe_lowpass_hz(e.session()), 120.0, "Redo was kept");
+        let steps = e.undo_history().len();
+        assert_eq!(e.execute("mix.lfe_lowpass", &json!({"hz": 120})).unwrap(), json!({"hz": 120.0}));
+        assert_eq!(e.undo_history().len(), steps, "and no step was added");
     }
 }
