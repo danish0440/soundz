@@ -1,9 +1,10 @@
 //! Edit › Copy Special › Audio as MIDI: pitch-track the selected audio into MIDI notes on the
 //! clipboard (paste them onto a MIDI or instrument track).
+use super::{CommandSpec, bad, has_range, range_param, tracks_required};
 
-use super::*;
-use crate::{Clipboard, cmd};
-use serde_json::json;
+use crate::{Clipboard, Engine, Result, cmd};
+use serde_json::{Value, json};
+use soundz_dsp::follow::part;
 use soundz_midi::{Note, Sequence};
 use soundz_model::{Clip, ClipId};
 
@@ -25,11 +26,14 @@ fn audio_as_midi(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(id, "select audio on an audio track"));
     }
     let r = crate::io::bounded_to_track(s, t, r);
-    let audio = soundz_mix::render_clips(s, t, r);
+    let label = s.track(t).map_or("", |x| x.name.as_str());
+    // (finding the pitches takes nearly all of the time)
+    let audio = part(0.0, 0.05, || crate::io::render_clips_whole(s, t, r, label))?;
     let n = audio.first().map_or(0, Vec::len);
     let k = audio.len().max(1) as f32;
     let mono: Vec<f32> = (0..n).map(|i| audio.iter().map(|c| c.get(i).copied().unwrap_or(0.0)).sum::<f32>() / k).collect();
-    let detected = soundz_dsp::pitch_detect::audio_to_notes(&mono, s.sample_rate.as_f64() as f32);
+    let detected = part(0.05, 1.0, || soundz_dsp::pitch_detect::audio_to_notes(&mono, s.sample_rate.as_f64() as f32));
+    crate::io::go_on(1, 1)?;
     let base = s.tempo.samples_to_ticks(r.start, s.sample_rate);
     let mut seq = Sequence::default();
     for d in &detected {
@@ -40,14 +44,16 @@ fn audio_as_midi(e: &mut Engine, p: &Value) -> Result<Value> {
     seq.sort();
     let count = seq.notes.len();
     let clip = Clip::midi(ClipId(0), "Audio as MIDI", 0, r.len(), seq);
-    e.clipboard = Clipboard { tracks: vec![vec![clip]], automation: vec![Vec::new()], ..Clipboard::of_range(e.session(), r) };
+    let mut clipboard = Clipboard { automation: vec![Vec::new()], ..Clipboard::of_range(s, r) };
+    clipboard.push_clips(s, r.start, vec![clip]);
+    e.clipboard = clipboard;
     Ok(json!({"notes": count, "length": r.len()}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundz_audio_io::AudioBuffer;
+    use craft_audio::AudioBuffer;
     use soundz_model::{ChannelFormat, TrackKind};
 
     #[test]
@@ -59,7 +65,7 @@ mod tests {
         a.extend(tone(330.0));
         let frames = a.len() as i64;
         let s = e.session_mut();
-        let src = crate::io::add_source(s, "mel", AudioBuffer { sample_rate: 48_000, channels: vec![a] }, None, soundz_audio_io::FileFormat::Wav);
+        let src = crate::io::add_source(s, "mel", AudioBuffer { sample_rate: 48_000, channels: vec![a] }, None, soundz_model::FileFormat::Wav);
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         let cid = s.new_clip_id();
         crate::edit::place_clip(s, t, Clip::audio(cid, "mel", src, 0, 0, frames));
